@@ -39,17 +39,10 @@ namespace esphome
             }
             return false;
         }
-        
-        bool Optimizer::is_heating_active(const ecodan::Status &status) {
-            return status.Operation == esphome::ecodan::Status::OperationMode::HEAT_ON;
-        }
-
-        bool Optimizer::is_cooling_active(const ecodan::Status &status) {
-            return status.Operation == esphome::ecodan::Status::OperationMode::COOL_ON;
-        }
 
         bool Optimizer::is_compressor_active(const ecodan::Status &status) {
-            return status.CompressorOn || status.CompressorFrequency > 0;
+            // both flags needs to be true to be active
+            return status.CompressorOn && status.CompressorFrequency > 0;
         }
 
         float Optimizer::clamp_flow_temp(float calculated_flow, float min_temp, float max_temp)
@@ -77,16 +70,18 @@ namespace esphome
 
         float Optimizer::get_feed_temp(OptimizerZone zone) {
             auto &status = this->state_.ecodan_instance->get_status();
+            auto ecodan_zone = (zone == OptimizerZone::ZONE_2) ? esphome::ecodan::Zone::ZONE_2 : esphome::ecodan::Zone::ZONE_1;
             if (status.has_independent_zone_temps())
-                return (zone == OptimizerZone::ZONE_2) ? status.Z2FeedTemperature : status.Z1FeedTemperature;        
-            return status.HpFeedTemperature;
+                return status.zone_feed_temperature(ecodan_zone);
+            return status.primary_feed_temperature();
         }
 
         float Optimizer::get_return_temp(OptimizerZone zone) {
             auto &status = this->state_.ecodan_instance->get_status();
+            auto ecodan_zone = (zone == OptimizerZone::ZONE_2) ? esphome::ecodan::Zone::ZONE_2 : esphome::ecodan::Zone::ZONE_1;
             if (status.has_independent_zone_temps())
-                return (zone == OptimizerZone::ZONE_2) ? status.Z2ReturnTemperature : status.Z1ReturnTemperature;        
-            return status.HpReturnTemperature;
+                return status.zone_return_temperature(ecodan_zone);
+            return status.primary_return_temperature();
         }
 
 
@@ -97,7 +92,7 @@ namespace esphome
             return status.Zone1FlowTemperatureSetPoint;
         }
 
-        float Optimizer::get_room_current_temp(OptimizerZone zone) {
+        float Optimizer::resolve_room_temp_(OptimizerZone zone, int *answered) {
             auto &status = this->state_.ecodan_instance->get_status();
 
             auto *src_cur = (zone == OptimizerZone::ZONE_2)
@@ -122,10 +117,62 @@ namespace esphome
                 }
             }
 
-            if (isnan(current_temp))
+            int answered_source = temp_feedback_source;
+            if (temp_feedback_source == 2 && !isnan(current_temp)) {
+                auto *vt_src = (zone == OptimizerZone::ZONE_2) ? this->state_.vt_temp_sensor_source_z2
+                                                               : this->state_.vt_temp_sensor_source_z1;
+                if (vt_src != nullptr && vt_src->active_index().value_or(0) == 3 &&
+                    this->odin_room_gate_(zone, nullptr, nullptr, nullptr)) answered_source = 3;
+            }
+
+            if (isnan(current_temp)) {
+                if (answered != nullptr) *answered = 0;
                 current_temp = (zone == OptimizerZone::ZONE_1) ? status.Zone1RoomTemperature : status.Zone2RoomTemperature;
+            } else if (answered != nullptr) {
+                *answered = answered_source;
+            }
 
             return current_temp;
+        }
+
+        bool Optimizer::odin_room_gate_(OptimizerZone zone, float *value, float *age, float *max_age) {
+            // Read when the decision is made: a published mirror is one component interval
+            // stale and cannot tell a silent ODIN from a refresh that did not run.
+            auto *feed = this->state_.odin_room_feed;
+            const float limit = (this->state_.odin_inherit_max_age != nullptr && this->state_.odin_inherit_max_age->has_state())
+                ? this->state_.odin_inherit_max_age->state : 900.0f;
+            float v = NAN, a = NAN;
+            const bool have = feed != nullptr &&
+                feed->room_feed(zone == OptimizerZone::ZONE_2 ? 1 : 0, &v, &a);
+            if (value != nullptr) *value = v;
+            if (age != nullptr) *age = a;
+            if (max_age != nullptr) *max_age = limit;
+            return have && v >= -20.0f && v <= 60.0f && a >= 0.0f && a <= limit;
+        }
+
+        float Optimizer::room_temp_from_odin(OptimizerZone zone) {
+            float v = NAN, a = NAN, max_age = 900.0f;
+            if (this->odin_room_gate_(zone, &v, &a, &max_age))
+                return v;
+            if (!isnan(v) || !isnan(a)) {
+                ESP_LOGI(OPTIMIZER_TAG,
+                         "ODIN room temp z%u refused (value=%.2f age=%.0fs, max %.0fs): nothing "
+                         "inherited, HP room temp stays in charge",
+                         zone == OptimizerZone::ZONE_2 ? 2 : 1, v, a, max_age);
+            }
+            return NAN;
+        }
+
+        void Optimizer::set_odin_room_feed(OdinRoomFeed *feed) {
+            this->state_.odin_room_feed = feed;
+        }
+
+        float Optimizer::get_room_current_temp(OptimizerZone zone) {
+            return this->resolve_room_temp_(zone, nullptr);
+        }
+
+        float Optimizer::room_temp_and_source(OptimizerZone zone, int *answered) {
+            return this->resolve_room_temp_(zone, answered);
         }
 
         float Optimizer::get_room_target_temp(OptimizerZone zone) {
@@ -153,6 +200,20 @@ namespace esphome
                 target_temp = (zone == OptimizerZone::ZONE_1) ? status.Zone1SetTemperature : status.Zone2SetTemperature;
 
             return target_temp;
+        }
+
+        bool Optimizer::vt_is_off_(OptimizerZone zone) {
+            auto *src = (zone == OptimizerZone::ZONE_2)
+                ? this->state_.temperature_feedback_source_z2
+                : this->state_.temperature_feedback_source_z1;
+            const auto source = (src != nullptr && src->has_state())
+                ? src->active_index().value_or(0) : 0;
+            if (source != 2) return false;
+
+            auto *vt = (zone == OptimizerZone::ZONE_2)
+                ? this->state_.asgard_vt_z2
+                : this->state_.asgard_vt_z1;
+            return vt != nullptr && vt->mode == esphome::climate::CLIMATE_MODE_OFF;
         }
 
         FlowLimits Optimizer::get_flow_limits(OptimizerZone zone) {
@@ -198,12 +259,11 @@ namespace esphome
 
         float Optimizer::enforce_step_limit(const ecodan::Status &status, float actual_flow_temp, float calculated_flow, bool is_cooling_mode) 
         {
-            const float MAX_FEED_STEP_CHANGE = 1.0f;
-            const float MAX_FEED_STEP_ADJUSTMENT = 0.5f;
-
+            // The boundary counts: a setpoint exactly 1.0 °C below the measured feed is
+            // already a stop risk, and both readings sit on the 0.1 °C grid.
             if (is_cooling_mode) 
             {
-                if ((calculated_flow - actual_flow_temp) > MAX_FEED_STEP_CHANGE)
+                if ((calculated_flow - actual_flow_temp) >= MAX_FEED_STEP_CHANGE)
                 {
                     float adjusted_target = actual_flow_temp + MAX_FEED_STEP_ADJUSTMENT;
                     
@@ -215,7 +275,7 @@ namespace esphome
             }
             else 
             {
-                if ((actual_flow_temp - calculated_flow) > MAX_FEED_STEP_CHANGE)
+                if ((actual_flow_temp - calculated_flow) >= MAX_FEED_STEP_CHANGE)
                 {
                     float adjusted_target = actual_flow_temp - MAX_FEED_STEP_ADJUSTMENT;
                     
@@ -227,6 +287,103 @@ namespace esphome
             }
 
             return calculated_flow;
+        }
+
+        float Optimizer::apply_flow_limits(OptimizerZone zone, float calculated, float target_delta_t, float guard_return_temp)
+        {
+            auto &status = this->state_.ecodan_instance->get_status();
+            bool cooling = this->is_cooling_mode(status, zone);
+            float feed = this->get_feed_temp(zone);
+            float ret = guard_return_temp;
+
+            bool guard_enabled = status.has_independent_zone_temps() && !isnan(feed) && !isnan(ret);
+
+            if (cooling)
+            {
+                if (guard_enabled && (ret - feed) > target_delta_t && calculated > feed)
+                {
+                    ESP_LOGI(OPTIMIZER_TAG,
+                        "[Buffer] Z%d Short-cycle guard (Cooling): ΔT actual %.2f > target %.2f — held %.2f → %.2f",
+                        (int)zone, ret - feed, target_delta_t, calculated, feed);
+                    calculated = feed;
+                }
+
+                // Step limit only protects a running compressor.
+                if (this->is_compressor_active(status))
+                    calculated = this->enforce_step_limit(status, feed, calculated, true);
+
+                float min_cool_target = 18.0f;
+                if (zone == OptimizerZone::ZONE_1)
+                {
+                    if (this->state_.minimum_cooling_flow_temp_z1 != nullptr)
+                        min_cool_target = this->state_.minimum_cooling_flow_temp_z1->state;
+                }
+                else if (zone == OptimizerZone::ZONE_2)
+                {
+                    min_cool_target = this->state_.minimum_cooling_flow_temp_z2->state;
+                }
+
+                // smart_start caps the flow on startup (water still warm) to avoid a slam-start.
+                bool cooling_active = status.is_cooling_active();
+                if (!cooling_active)
+                {
+                    float smart_start = this->state_.cooling_smart_start_temp->state;
+                    if (min_cool_target > smart_start)
+                    {
+                        ESP_LOGW(OPTIMIZER_TAG,
+                            "Z%d COOLING: min_cool_target (%.1f) > smart_start (%.1f) — clamping to min_cool_target.",
+                            (int)zone, min_cool_target, smart_start);
+                        smart_start = min_cool_target;
+                    }
+                    calculated = this->clamp_flow_temp(calculated, min_cool_target, smart_start);
+                }
+                else
+                {
+                    calculated = std::max(calculated, min_cool_target);
+                }
+            }
+            else
+            {
+                if (guard_enabled && (feed - ret) > target_delta_t && calculated < feed)
+                {
+                    ESP_LOGI(OPTIMIZER_TAG,
+                        "[Buffer] Z%d Short-cycle guard (Heating): ΔT actual %.2f > target %.2f — held %.2f → %.2f",
+                        (int)zone, feed - ret, target_delta_t, calculated, feed);
+                    calculated = feed;
+                }
+
+                calculated = this->round_nearest(calculated);
+
+                auto limits = this->get_flow_limits(zone);
+                calculated = this->enforce_step_limit(status, feed, calculated, false);
+                // only skip clamp during post dhw window
+                if (!this->is_post_dhw_window(status))
+                    calculated = this->clamp_flow_temp(calculated, limits.min, limits.max);
+            }
+
+            return calculated;
+        }
+
+        float Optimizer::limit_external_flow(OptimizerZone zone, float requested)
+        {
+            auto &status = this->state_.ecodan_instance->get_status();
+            if (isnan(requested))
+                return requested;
+            if (this->is_dhw_active(status))
+                return requested;
+
+            bool cooling = this->is_cooling_mode(status, zone);
+
+            // The buffer short-cycle guard stays off here, in both directions because:
+            // (feed − ret) > (requested − ret) is equal to  feed > requested
+            float limited = this->apply_flow_limits(zone, requested, NAN, NAN);
+            if (limited != requested)
+            {
+                ESP_LOGD(OPTIMIZER_TAG,
+                    "Z%d External flow limited: %.2f → %.2f (feed %.2f, %s)",
+                    (int)zone, requested, limited, this->get_feed_temp(zone), cooling ? "cooling" : "heating");
+            }
+            return limited;
         }
     } // namespace optimizer
 } // namespace esphome
