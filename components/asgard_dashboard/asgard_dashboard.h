@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <cstdio>
+#include <memory>
 #include <vector>
 #include <atomic>
 
@@ -20,6 +22,7 @@
 #include "esphome/components/button/button.h"
 
 #include "asgard_lfs.h"
+#include "daily_perf.h"
 
 // forward decl
 namespace esphome {
@@ -39,6 +42,10 @@ struct DashboardAction {
 };
 
 static constexpr int OW_PROBE_COUNT = 6;
+
+// A hand-closed zone contact (the /vt-test wiring test) is a continuous heat
+// demand, so it is released automatically after this many milliseconds.
+static constexpr uint32_t VT_FORCE_MAX_MS = 15 * 60 * 1000;
 
 enum OwRole {
   OW_FEED = 0,
@@ -71,9 +78,44 @@ struct DashboardSnapshot {
   bool sw_ow_enable{false};
   bool status_short_cycle_lockout{false};
 
+  // Oil return boost
+  bool sw_oil_return_enabled{false};
+  bool oil_return_active{false};
+  bool monobloc{false};
+  float oil_return_low_speed_hours{NAN};
+
+  // Compressor capacity limit: what we asked for and what the FTC is really sending outdoors.
+  int capacity_limit_requested{100};
+  int capacity_limit_active{100};
+  bool capacity_limit_override{false};
+
+  // Virtual thermostat wiring test (/vt-test): raw bus facts plus driven relay
+  int dip1{-1};
+  int dip2{-1};
+  int dip3{-1};
+  int master_z1{-1};
+  int master_z2{-1};
+  bool vt_relay_z1{false};
+  bool vt_relay_z2{false};
+  bool vt_ovr_z1{false};
+  bool vt_ovr_z2{false};
+  bool vt_force_z1{false};
+  bool vt_force_z2{false};
+  bool prohibit_heat_z1{false};
+  bool prohibit_heat_z2{false};
+  float vt_input_z1{NAN};
+  float vt_input_z2{NAN};
+  float vt_left_z1{0};
+  float vt_left_z2{0};
+
   // Float sensors
   float hp_feed_temp{NAN};
   float hp_return_temp{NAN};
+  float z1_feed_temp{NAN};
+  float z1_return_temp{NAN};
+  float z2_feed_temp{NAN};
+  float z2_return_temp{NAN};
+  float mixing_tank_temp{NAN};
   float outside_temp{NAN};
   float liquid_pipe_temp{NAN};
   float condensing_temp{NAN};
@@ -129,6 +171,9 @@ struct DashboardSnapshot {
   NumData num_temperature_feedback_z1;
   NumData num_temperature_feedback_z2;
 
+  // kWh meter feedback (external energy meter reading)
+  NumData num_solver_kwh_meter_feedback;
+
 
   // Climate data
   struct ClimData { float curr{NAN}; float tar{NAN}; int action{-1}; int mode{-1}; };
@@ -150,6 +195,7 @@ struct DashboardSnapshot {
   int sel_temp_source_z2{-1};
   int sel_lockout_duration{-1};
   int sel_lockout_strategy{-1};
+  int sel_solver_kwh_meter_feedback_source{-1};
 
   float ow_sensor[OW_PROBE_COUNT]{NAN, NAN, NAN, NAN, NAN, NAN};
   NumData ow_offset[OW_PROBE_COUNT];
@@ -171,9 +217,15 @@ struct DashboardSnapshot {
 
   // Service codes & Holiday
   bool sw_service_codes_enabled{false};
+  bool sw_uart_debug_enabled{false};
   bool sw_holiday_mode{false};
 
   NumData num_legionella_dhw_setpoint;
+
+  NumData num_oil_return_low_freq;
+  NumData num_oil_return_low_hours;
+  NumData num_oil_return_duration_min;
+  NumData num_oil_return_flow_delta_k;
 
 
   // Odin MQTT config (System tab)
@@ -276,10 +328,12 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   void set_sw_defrost_mit(switch_::Switch *s)                 { sw_defrost_mit_ = s; }
   void set_sw_smart_boost(switch_::Switch *s)                 { sw_smart_boost_ = s; }
   void set_sw_force_dhw(switch_::Switch *s)                   { sw_force_dhw_ = s; }
+  void set_sw_oil_return_enabled(switch_::Switch *s)          { sw_oil_return_enabled_ = s; }
   void set_sw_ow_enable(switch_::Switch *s)                   { sw_ow_enable_ = s; }
   void set_pred_sc_switch(switch_::Switch *s)                 { pred_sc_switch_ = s; }
   void set_sw_power_mode(switch_::Switch *s)                  { sw_power_mode_ = s; }
   void set_sw_service_codes_enabled(switch_::Switch *s)        { sw_service_codes_enabled_ = s; }
+  void set_sw_uart_debug_enabled(switch_::Switch *s)           { sw_uart_debug_enabled_ = s; }
   void set_sw_holiday_mode(switch_::Switch *s)                 { sw_holiday_mode_ = s; }
   void set_sw_legionella_dhw_automation(switch_::Switch *s)    { sw_legionella_dhw_automation_ = s; }
 
@@ -311,6 +365,12 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   void set_num_hysteresis_z1(number::Number *n)               { num_hysteresis_z1_ = n; }
   void set_num_hysteresis_z2(number::Number *n)               { num_hysteresis_z2_ = n; }
   void set_num_legionella_dhw_setpoint(number::Number *n)      { num_legionella_dhw_setpoint_ = n; }
+  void set_num_oil_return_low_freq(number::Number *n)         { num_oil_return_low_freq_ = n; }
+  void set_num_oil_return_low_hours(number::Number *n)        { num_oil_return_low_hours_ = n; }
+  void set_num_oil_return_duration_min(number::Number *n)     { num_oil_return_duration_min_ = n; }
+  void set_num_oil_return_flow_delta_k(number::Number *n)     { num_oil_return_flow_delta_k_ = n; }
+  void set_bin_oil_return_active(binary_sensor::BinarySensor *b) { bin_oil_return_active_ = b; }
+  void set_sensor_oil_return_low_speed_hours(sensor::Sensor *s)  { sensor_oil_return_low_speed_hours_ = s; }
   void set_minimum_compressor_on_time(number::Number *n)      { minimum_compressor_on_time_ = n; }
 
   // Cooling settings (numbers)
@@ -328,6 +388,14 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   void set_heatpump_climate_z2(climate::Climate *c)           { heatpump_climate_z2_ = c; }
   void set_flow_climate_z1(climate::Climate *c)               { flow_climate_z1_ = c; }
   void set_flow_climate_z2(climate::Climate *c)               { flow_climate_z2_ = c; }
+
+  // Virtual thermostat wiring test (/vt-test)
+  void set_sw_relay_z1(switch_::Switch *s)                   { sw_relay_z1_ = s; }
+  void set_sw_relay_z2(switch_::Switch *s)                   { sw_relay_z2_ = s; }
+  void set_sw_odin_override_z1(switch_::Switch *s)           { sw_odin_override_z1_ = s; }
+  void set_sw_odin_override_z2(switch_::Switch *s)           { sw_odin_override_z2_ = s; }
+  void set_num_vt_input_z1(number::Number *n)                { num_vt_input_z1_ = n; }
+  void set_num_vt_input_z2(number::Number *n)                { num_vt_input_z2_ = n; }
 
   // Globals
   void set_ui_use_room_z1(esphome::globals::RestoringGlobalsComponent<bool> *g) { ui_use_room_z1_ = g; }
@@ -347,30 +415,6 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   void set_solver_kwh_meter_feedback_source(select::Select *s) { solver_kwh_meter_feedback_source_ = s; }
   void set_solver_kwh_meter_feedback(number::Number *n)       { solver_kwh_meter_feedback_ = n; }
 
-  void set_num_raw_heat_produced(number::Number *n)           { num_raw_heat_produced_ = n; }
-  void set_num_raw_elec_consumed(number::Number *n)           { num_raw_elec_consumed_ = n; }
-  void set_num_raw_runtime_hours(number::Number *n)           { num_raw_runtime_hours_ = n; }
-  void set_num_raw_avg_outside_temp(number::Number *n)        { num_raw_avg_outside_temp_ = n; }
-  void set_num_raw_avg_room_temp(number::Number *n)           { num_raw_avg_room_temp_ = n; }
-  void set_num_raw_delta_room_temp(number::Number *n)         { num_raw_delta_room_temp_ = n; }
-  void set_num_raw_hl_tm_product(number::Number *n)           { num_raw_hl_tm_product_ = n; }
-  void set_num_raw_solar_factor(number::Number *n)            { num_raw_solar_factor_ = n; }
-  void set_num_raw_heat_produced_z2(number::Number *n)    { num_raw_heat_produced_z2_ = n; }
-  void set_num_raw_elec_consumed_z2(number::Number *n)    { num_raw_elec_consumed_z2_ = n; }
-  void set_num_raw_runtime_hours_z2(number::Number *n)    { num_raw_runtime_hours_z2_ = n; }
-  void set_num_raw_avg_room_temp_z2(number::Number *n)    { num_raw_avg_room_temp_z2_ = n; }
-  void set_num_raw_delta_room_temp_z2(number::Number *n)  { num_raw_delta_room_temp_z2_ = n; }
-
-  void set_num_raw_cool_produced(number::Number *v)           { num_raw_cool_produced_ = v; }
-  void set_num_raw_cool_elec_consumed(number::Number *v)      { num_raw_cool_elec_consumed_ = v; }
-  void set_num_raw_cool_runtime_hours(number::Number *v)      { num_raw_cool_runtime_hours_ = v; }
-  void set_num_raw_cool_avg_outside_temp(number::Number *v)   { num_raw_cool_avg_outside_temp_ = v; }
-  void set_num_raw_cool_avg_room_temp(number::Number *v)      { num_raw_cool_avg_room_temp_ = v; }
-  void set_num_raw_cool_produced_z2(number::Number *n)    { num_raw_cool_produced_z2_ = n; }
-  void set_num_raw_cool_elec_consumed_z2(number::Number *n) { num_raw_cool_elec_consumed_z2_ = n; }
-  void set_num_raw_cool_runtime_hours_z2(number::Number *n) { num_raw_cool_runtime_hours_z2_ = n; }
-  void set_num_raw_cool_avg_room_temp_z2(number::Number *n) { num_raw_cool_avg_room_temp_z2_ = n; }
-
 
   // AsyncWebHandler
   bool canHandle(AsyncWebServerRequest *request) const override;
@@ -386,6 +430,7 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
  protected:
   void handle_root_(AsyncWebServerRequest *request);
   void handle_setup_(AsyncWebServerRequest *request);
+  void handle_vt_test_(AsyncWebServerRequest *request);
   void handle_state_(AsyncWebServerRequest *request);
   void handle_set_(AsyncWebServerRequest *request);
   void dispatch_set_(const std::string &key, const std::string &sval, float fval, bool is_string);
@@ -457,10 +502,13 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   switch_::Switch *sw_defrost_mit_{nullptr};
   switch_::Switch *sw_smart_boost_{nullptr};
   switch_::Switch *sw_force_dhw_{nullptr};
+  switch_::Switch *sw_oil_return_enabled_{nullptr};
+  binary_sensor::BinarySensor *bin_oil_return_active_{nullptr};
   switch_::Switch *sw_ow_enable_{nullptr};
   switch_::Switch *pred_sc_switch_{nullptr};
   switch_::Switch *sw_power_mode_{nullptr};
   switch_::Switch *sw_service_codes_enabled_{nullptr};
+  switch_::Switch *sw_uart_debug_enabled_{nullptr};
   switch_::Switch *sw_holiday_mode_{nullptr};
   switch_::Switch *sw_legionella_dhw_automation_{nullptr};
 
@@ -499,6 +547,16 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   climate::Climate *flow_climate_z1_{nullptr};
   climate::Climate *flow_climate_z2_{nullptr};
 
+  // Virtual thermostat wiring test (/vt-test)
+  switch_::Switch *sw_relay_z1_{nullptr};
+  switch_::Switch *sw_relay_z2_{nullptr};
+  switch_::Switch *sw_odin_override_z1_{nullptr};
+  switch_::Switch *sw_odin_override_z2_{nullptr};
+  number::Number *num_vt_input_z1_{nullptr};
+  number::Number *num_vt_input_z2_{nullptr};
+  bool vt_forced_[2]{false, false};
+  uint32_t vt_force_until_ms_[2]{0, 0};
+
   esphome::globals::RestoringGlobalsComponent<bool> *ui_use_room_z1_{nullptr};
   esphome::globals::RestoringGlobalsComponent<bool> *ui_use_room_z2_{nullptr};
   esphome::globals::RestoringGlobalsComponent<float> *legionella_saved_dhw_setpoint_{nullptr};
@@ -519,29 +577,13 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   select::Select *solver_kwh_meter_feedback_source_{nullptr};
   number::Number *solver_kwh_meter_feedback_{nullptr};
 
-  number::Number *num_raw_heat_produced_{nullptr};
-  number::Number *num_raw_elec_consumed_{nullptr};
-  number::Number *num_raw_runtime_hours_{nullptr};
-  number::Number *num_raw_avg_outside_temp_{nullptr};
-  number::Number *num_raw_avg_room_temp_{nullptr};
-  number::Number *num_raw_delta_room_temp_{nullptr};
-  number::Number *num_raw_hl_tm_product_{nullptr};
-  number::Number *num_raw_solar_factor_{nullptr};
-  number::Number *num_raw_heat_produced_z2_{nullptr};
-  number::Number *num_raw_elec_consumed_z2_{nullptr};
-  number::Number *num_raw_runtime_hours_z2_{nullptr};
-  number::Number *num_raw_avg_room_temp_z2_{nullptr};
-  number::Number *num_raw_delta_room_temp_z2_{nullptr};
-  number::Number *num_raw_cool_produced_{nullptr};
-  number::Number *num_raw_cool_elec_consumed_{nullptr};
-  number::Number *num_raw_cool_runtime_hours_{nullptr};
-  number::Number *num_raw_cool_avg_outside_temp_{nullptr};
-  number::Number *num_raw_cool_avg_room_temp_{nullptr};
-  number::Number *num_raw_cool_produced_z2_{nullptr};
-  number::Number *num_raw_cool_elec_consumed_z2_{nullptr};
-  number::Number *num_raw_cool_runtime_hours_z2_{nullptr};
-  number::Number *num_raw_cool_avg_room_temp_z2_{nullptr};
   number::Number *num_legionella_dhw_setpoint_{nullptr};
+
+  number::Number *num_oil_return_low_freq_{nullptr};
+  number::Number *num_oil_return_low_hours_{nullptr};
+  number::Number *num_oil_return_duration_min_{nullptr};
+  number::Number *num_oil_return_flow_delta_k_{nullptr};
+  sensor::Sensor *sensor_oil_return_low_speed_hours_{nullptr};
 
   sensor::Sensor *ow_sensor_[OW_PROBE_COUNT]{nullptr};
   number::Number *ow_offset_[OW_PROBE_COUNT]{nullptr};
@@ -567,31 +609,95 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
 
   MinuteRecord http_wb_snap_[LFS_FLUSH_COUNT];   // read-side snapshot for HTTP
   size_t       http_wb_count_{0};
+  // Records still on their way to flash, which a dump has to read from RAM.
+  MinuteRecord http_fs_snap_[LFS_FLUSH_COUNT];
 
   int16_t last_hist_prod_{-32768};
 
   size_t            history_head_{0};
   size_t            history_count_{0};
+  size_t            history_max_{MAX_MINUTES};
+  // Bumped when lfs_flush_snap_ is re-armed, so the flush clears only its own.
+  uint32_t          lfs_flush_gen_{0};
   SemaphoreHandle_t history_mutex_{NULL};
   uint32_t          last_history_time_{0};
   uint32_t          last_header_persist_ms_{0};   // head/count bookmark, see LFS_HEADER_PERSIST_MS
 
-  size_t hourly_head_{0};
-  size_t hourly_count_{0};
+  size_t            daily_max_{MAX_DAILY};
+  size_t            daily_head_{0};
+  size_t            daily_count_{0};
+  // The slot the last filed day owns, so a day measured again rewrites itself.
+  bool              daily_slot_valid_{false};
+  size_t            daily_last_pos_{0};
+  uint32_t          daily_last_ts_{0};
+  DailyPerfTracker  daily_perf_;
+
 
   void setup_lfs();
+  // Ring growth and retired-archive reclaim, deferred to lfs_task_.
+  void run_deferred_lfs_work_();
   static void lfs_task_(void* arg);
+
+  // ── Minute-archive restore, see MinuteImport ──────────────────────────────
+  void feed_minute_import_(const uint8_t *data, size_t len, size_t index);
+  bool begin_minute_import_();
+  bool stage_minute_record_(const MinuteRecord &rec);
+  bool flush_minute_batch_();
+  void abort_minute_import_();
+  void apply_minute_import_();   // runs on lfs_task_
 
   TaskHandle_t      lfs_task_handle_{nullptr};
   SemaphoreHandle_t lfs_trigger_{nullptr};
 
   bool              lfs_mounted_{false}; 
+  bool              lfs_deferred_pending_{false};
+  bool              lfs_resizing_{false};      // ring rename+copy in progress, readers must stay off
+  uint32_t          lfs_row_addr_{0};    // the table's history row, 0 = no such row
+  uint32_t          lfs_row_size_{0};
+  uint32_t          lfs_used_addr_{0};   // the partition history really mounted on
+  uint32_t          lfs_used_size_{0};
+  uint32_t          lfs_flash_size_{0};
+  uint32_t          lfs_flash_chip_{0};   // what the chip really holds, vs what we may address
+
+  bool              lfs_reserved_{false};  // that area is the csv's, not a table row
+  char              lfs_reason_[176]{"history storage is not mounted"};  // what a user can paste
+
+  bool              lfs_hourly_reclaimed_{false};
+  uint32_t          lfs_boot_ms_{0};
+  uint8_t           lfs_grow_attempts_{0};
+
+  // ── Minute restore: staged in LFS_MINUTES_IMPORT_PATH, swapped by lfs_task_, answered over minute_import_done_ ──
+  static constexpr size_t MINUTE_IMPORT_BATCH = 64;  // records per staging write
+
+  struct MinuteImport {
+    bool     active{false};             // a transfer is open
+    bool     failed{false};
+    const char* fail_msg{nullptr};      // fixed strings, never request bytes
+    FILE*    staging{nullptr};
+    CircularFileHeader hdr{};
+    size_t   hdr_have{0};               // container header bytes collected
+    uint8_t  part[sizeof(MinuteRecord)];  // sub-record carry between chunks
+    size_t   part_len{0};
+    std::unique_ptr<uint8_t[]> batch;   // MINUTE_IMPORT_BATCH records
+    size_t   batch_len{0};
+    size_t   keep{0};                   // records the live ring can hold
+    size_t   skip{0};                   // oldest surplus, dropped on arrival
+    size_t   seen{0};                   // records past the container header
+    size_t   staged{0};                 // records in the staging file
+    bool     apply_requested{false};    // lfs_task_ owns the rest
+    bool     apply_ok{false};
+    size_t   apply_written{0};
+    const char* apply_fail{nullptr};
+  };
+  MinuteImport      minute_import_;
+  SemaphoreHandle_t minute_import_done_{NULL};
 
   // ── Snapshot (thread-safe sensor cache) ──────────────────────────────────
 
   DashboardSnapshot current_snapshot_;
   SemaphoreHandle_t snapshot_mutex_ = NULL;
   uint32_t          last_snapshot_time_{0};
+  uint32_t          last_capacity_send_{0};
   void update_snapshot_();
 
 
@@ -599,11 +705,12 @@ class EcodanDashboard : public Component, public AsyncWebHandler {
   // ── HTTP helpers ──────────────────────────────────────────────────────────
 
   void record_history_();
+  void capture_daily_perf_(time_t ts);
+  void handle_daily_request_(AsyncWebServerRequest *request);
   void handle_history_request_(AsyncWebServerRequest *request);
-  void send_hourly_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts);
   void send_minute_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts);
-  void handle_export_hourly_(AsyncWebServerRequest *request);
-  void handle_export_physics_(AsyncWebServerRequest *request);
+  void handle_export_minutes_(AsyncWebServerRequest *request);
+  void handle_import_minutes_(AsyncWebServerRequest *request);
   void handle_js_(AsyncWebServerRequest *request);
   void send_chunked_(AsyncWebServerRequest *request, const char *content_type,
                      const uint8_t *data, size_t length, const char *cache_control);

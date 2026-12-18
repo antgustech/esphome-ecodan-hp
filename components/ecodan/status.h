@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <cmath>
 #define IS_BIT_SET(value, bit) (((value) & (1U << (bit))) != 0)
 
 namespace esphome {
@@ -20,7 +21,7 @@ namespace ecodan
         bool In5ThermostatRequest;
         bool In6ThermostatRequest;
         uint8_t OutputPower;
-        float ComputedOutputPower;
+        float ComputedOutputPower{0};
         uint8_t Controller;
 
         float Zone1SetTemperature{NAN};
@@ -31,8 +32,9 @@ namespace ecodan
         float Zone2RoomTemperature{NAN};
         float LegionellaPreventionSetPoint;
         float DhwTemperatureDrop;
-        uint8_t MaximumFlowTemperature;
-        uint8_t MinimumFlowTemperature;
+
+        float MaximumFlowTemperature = NAN;
+        float MinimumFlowTemperature = NAN;
         float OutsideTemperature{NAN};
         float HpFeedTemperature{NAN};
         float HpReturnTemperature{NAN};
@@ -55,8 +57,8 @@ namespace ecodan
         float HpRefrigerantCondensingTemperature;
         float DhwTemperature{NAN};
         float DhwSecondaryTemperature{NAN};
-        float BoilerFlowTemperature;
-        float BoilerReturnTemperature;
+        float BoilerFlowTemperature{NAN};
+        float BoilerReturnTemperature{NAN};
         uint8_t FlowRate {0};
         float DhwFlowTemperatureSetPoint{NAN};
         float RadiatorFlowTemperatureSetPoint;
@@ -175,14 +177,17 @@ namespace ecodan
 
         // Efficiency
         uint8_t CompressorFrequency {0};
+        // Capacity limit the FTC sends outdoors (GET 0x05 byte 5): 0 = 100 %, 1..9 = 10..90 %, 10 = 0 %.
+        uint8_t CapacityLimitActiveIndex {0};
         //uint8_t CompressorOperatingLevel {0};
         bool CompressorOn = false;
-        float EnergyConsumedHeating;
-        float EnergyConsumedCooling;
-        float EnergyDeliveredHeating;
-        float EnergyDeliveredCooling;
-        float EnergyConsumedDhw;
-        float EnergyDeliveredDhw;
+
+        float EnergyConsumedHeating{0};
+        float EnergyConsumedCooling{0};
+        float EnergyDeliveredHeating{0};
+        float EnergyDeliveredCooling{0};
+        float EnergyConsumedDhw{0};
+        float EnergyDeliveredDhw{0};
         float EnergyConsumedIncreasing{0};
 
         // Service codes
@@ -221,14 +226,23 @@ namespace ecodan
             return IS_BIT_SET(DipSwitch2, 3);
         }
 
+        bool is_monobloc() const {
+            // SW1-7: ON = monobloc, OFF = split
+            return IS_BIT_SET(DipSwitch1, 6);
+        }
+
         bool has_mixing_tank() const {
             // SW2-6
             return IS_BIT_SET(DipSwitch2, 5);
         }
 
-        bool has_independent_zone_temps() const {
+        bool has_mixing_valve() const {
             //  SW2-7 is only valid active when SW3-6 is off
-            return has_mixing_tank() || (IS_BIT_SET(DipSwitch2, 6) && !IS_BIT_SET(DipSwitch3, 5));
+            return IS_BIT_SET(DipSwitch2, 6) && !IS_BIT_SET(DipSwitch3, 5);
+        }
+
+        bool has_independent_zone_temps() const {
+            return has_mixing_tank() || has_mixing_valve();
         }
 
         static float prefer_measured(float measured, float bus) {
@@ -243,6 +257,13 @@ namespace ecodan
         float primary_feed_temperature() const { return prefer_measured(HpDallasFeedTemperature, HpFeedTemperature); }
         float primary_return_temperature() const { return prefer_measured(HpDallasReturnTemperature, HpReturnTemperature); }
 
+        float z1_feed_temperature_bus() const { return Z1FeedTemperature; }
+        float z2_feed_temperature_bus() const { return Z2FeedTemperature; }
+        float primary_feed_temperature_bus() const { return HpFeedTemperature; }
+        float z1_return_temperature_bus() const { return Z1ReturnTemperature; }
+        float z2_return_temperature_bus() const { return Z2ReturnTemperature; }
+        float primary_return_temperature_bus() const { return HpReturnTemperature; }
+
         // Both ends or neither: a delta subtracts one sensor from the other, so a
         // single mapped probe must not mix into the bus thermistor's reading.
         bool has_dallas_hp_temps() const {
@@ -251,6 +272,14 @@ namespace ecodan
 
         float zone_feed_temperature(Zone zone) const {
             return zone == Zone::ZONE_2 ? z2_feed_temperature() : z1_feed_temperature();
+        }
+
+        float zone_feed_temperature_bus(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_feed_temperature_bus() : z1_feed_temperature_bus();
+        }
+
+        float zone_return_temperature_bus(Zone zone) const {
+            return zone == Zone::ZONE_2 ? z2_return_temperature_bus() : z1_return_temperature_bus();
         }
 
         float zone_return_temperature(Zone zone) const {
@@ -277,19 +306,39 @@ namespace ecodan
         }
 
         float get_tank_temperature() const { 
-            if ((is_ftc5_or_lower() || DhwSecondaryTemperature == 0.0f) || DhwSecondaryTemperature == 25.0f)
+            if (is_ftc5_or_lower() || std::isnan(DhwSecondaryTemperature) || DhwSecondaryTemperature == 0.0f)
                 return DhwTemperature;
             
             // for package units, the secondary temp is the top tank temp
-            // DhwSecondaryTemperature == 25.0f for ftc6+ without secondary sensor
+            // For ftc6+ without secondary sensor the presence gate in response.cpp leaves NAN here
             return DhwSecondaryTemperature;
         }
 
         float get_lower_tank_temperature() const {
-            if ((is_ftc5_or_lower() || DhwSecondaryTemperature == 0.0f) || DhwSecondaryTemperature == 25.0f)
+            if (is_ftc5_or_lower() || std::isnan(DhwSecondaryTemperature) || DhwSecondaryTemperature == 0.0f)
                 return NAN;
             
             return DhwTemperature;
+        }
+
+        //  FTC | mixing tank | mixing valve | THW10   | live zone feed  | step feed
+        //  ----+-------------+--------------+---------+-----------------+------------
+        //  5   | on          | on           | absent  | THW6 (1m from 1)| primary
+        //  7   | on          | off          | present | THW6 after tank | primary
+        //  6   | on          | off          | absent  | THW6 after tank | zone feed
+        //  6   | on          | on           | absent  | THW6, pump on   | zone feed
+
+        bool should_guard_primary_feed_temp() const {
+            if (has_mixing_tank()) {
+                // Mixing tank with THW10 and without mixing valve need to step limit on primary feed
+                if (!has_mixing_valve() && !std::isnan(MixingTankTemperature))
+                    return true;
+                // ftc5 and lower do not have mixing tank
+                if (is_ftc5_or_lower() && has_mixing_valve())
+                    return true;
+            }
+
+            return false;
         }
 
         CONTROLLER_FLAG get_svc_flags() const
@@ -367,7 +416,7 @@ namespace ecodan
                 auto mz_status_active = zone == Zone::ZONE_1 ? 
                     (MultiZoneStatus == 1 || MultiZoneStatus == 2) : (MultiZoneStatus == 1 || MultiZoneStatus == 3);
 
-                return mz_status_active;
+                return mz_status_active || zone_pump_running(zone);
             }
 
             return true;
@@ -389,10 +438,26 @@ namespace ecodan
                 auto mz_status_active = zone == Zone::ZONE_1 ? 
                     (MultiZoneStatus == 1 || MultiZoneStatus == 2) : (MultiZoneStatus == 1 || MultiZoneStatus == 3);
 
-                return mz_status_active;
+                return mz_status_active || zone_pump_running(zone);
             }
 
             return true;
+        }
+
+        // Idle for this zone: the byte does not name it and its own pump stands still.
+        bool zone_is_idle(Zone zone) const {
+            if (!has_2zones())
+                return false;
+
+            auto mz_names_zone = zone == Zone::ZONE_1 ? (MultiZoneStatus == 1 || MultiZoneStatus == 2)
+                                                      : (MultiZoneStatus == 1 || MultiZoneStatus == 3);
+            return !mz_names_zone && !zone_pump_running(zone);
+        }
+
+        bool zone_pump_running(Zone zone) const {
+            if (!has_independent_zone_temps())
+                return false;
+            return zone == Zone::ZONE_1 ? WaterPump2Active : (has_2zones() && WaterPump3Active);
         }
 
 /* polynomial fit for

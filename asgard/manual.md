@@ -23,7 +23,7 @@
 12. [Settings — Auto Adaptive](#12-settings--auto-adaptive)
 13. [Settings — DHW & Legionella](#13-settings--dhw--legionella)
 14. [Settings — Advanced Control](#14-settings--advanced-control)
-15. [Misc Tab — Power, Modes & 1-Wire Sensors](#15-misc-tab--power-modes--1-wire-sensors)
+15. [Misc Tab — Power, Modes, Oil Return & 1-Wire Sensors](#15-misc-tab--power-modes-oil-return--1-wire-sensors)
 16. [Solver Tab (ODIN Module)](#16-solver-tab-odin-module)
 17. [System Tab](#17-system-tab)
 18. [Firmware — Variants, OTA & USB Recovery](#18-firmware--variants-ota--usb-recovery)
@@ -59,15 +59,18 @@ While Asgard is highly capable, it is important to set the right expectations re
 
   | FTC board | Status |
   |-----------|--------|
-  | **FTC4 (firmware ≥ 12.01)** | Supported — not all commands are available |
+  | **FTC4 (firmware ≥ 12.01)** | Supported — not all commands are available (see the FTC4 notes below), and FTC5 limitations also apply |
   | **FTC5** | Supported — **no real-time energy consumption** reporting. Asgard falls back to the daily reported consumption, so the per-hour energy bars in the dashboard will not display a value. If you need hourly energy data, install an energy meter and link it in Home Assistant. |
   | **FTC6 / FTC7** | Full support |
+
+> **FTC4 known limitations** (confirmed on CN105 captures, EHST20C-YM9EB):
+> - **The DHW setpoint is panel-only.** Writes over CN105 are acknowledged but ignored. Workaround: use **DHW Force** and stop it from Home Assistant at the target temperature.
+> - **Software "prohibit heating" has no effect in compensation-curve mode.** The server-control prohibit flags do not stop heating while the unit runs on its weather compensation curve — the heat pump keeps heating with prohibit active. Use a control mode Asgard can command directly (**flow temperature mode**, whose flow setpoint is writable on the FTC4) or a hardware contact on **IN1/IN6** to stop heating.
 
 > **Note:** Some SUZ units do not support service codes and will not show certain sensors (compressor starts, liquid pipe, ...).
 
 - **Proxy (pass-through) port:** the **SL/PX** port lets you keep an official or third-party module connected alongside Asgard.
-  - **Supported via proxy:** modern MelCloud Wi-Fi adapters (e.g. **MAC-567IF-E**) and **Procon** Modbus interfaces.
-  - **Not supported via proxy:** the **PAC-WF010-E** Wi-Fi module will **not** work when proxied through the Asgard PCB. It must be disconnected.
+  - **Supported via proxy:** modern MelCloud Wi-Fi adapters (e.g. **MAC-597IF-E**), the older **PAC-WF010-E** Wi-Fi module, and **Procon** Modbus interfaces.
 
 - **Room temperature sensor resolution:** Auto Adaptive works best with a room sensor that reports at **0.1 °C resolution** (e.g. a wired DS18B20, or a Home Assistant sensor. REST API can also be used to push sensor data). The sensor in the main Mitsubishi display (MRC) or a wireless thermostat (RCx) only reports in **0.5 °C steps** — use it only if no other sensor is available.
 - **Virtual thermostats:** the R1/R2 relay inputs (IN1/IN6) are what allow Asgard to directly start/stop the heat pump. If you do not wire them, Auto Adaptive can still run by reading the room temperature from another source (MRC, REST API), but Asgard can then only act through the heat pump's own climate modes.
@@ -101,7 +104,7 @@ Asgard is provided under a strict home-use agreement. By using the Asgard softwa
 | ![Top](./img/case-top.png) | ![Front](./img/case-front.png) | ![Side](./img/case-side.png) | ![PCB](./img/case-pcb.png) |
 | *USB-C on the side* | *HP: CN105 to heat pump* | *R1: first 2 inputs for relay 1* | |
 | *Reset button on top* | *SL/PX: CN105 to MelCloud/Procon* | *R2: last 2 inputs for relay 2* | |
-| | | *One Wire: 3/P=Power, X=data, G=GND* | |
+| | | *One Wire: 3/P=Power, X/S=data, G=GND* | |
 
 <small>* Left to right orientation</small>
 
@@ -113,7 +116,7 @@ Asgard is provided under a strict home-use agreement. By using the Asgard softwa
 4. **Boot/Reset Buttons** — used for manual flashing (recovery mode).
 5. **Temp Sensor Header** *(optional)* — for a wired Dallas DS18B20 sensor:
    - **3 / P:** One Wire power
-   - **X:** One Wire data
+   - **X / S:** One Wire data
    - **G:** One Wire GND
 
    <small>If your case is marked **3**, the power pin is 3.3 V. If it is marked **P**, the power pin is 5 V.</small>
@@ -127,7 +130,7 @@ Asgard is provided under a strict home-use agreement. By using the Asgard softwa
 
 ## 5. Safety Warnings
 
-> [!DANGER]
+> [!WARNING]
 > **HIGH VOLTAGE WARNING (230 V)**
 > The internal unit of your heat pump operates on mains voltage.
 > * **ALWAYS switch off the power** at the breaker panel before opening the casing.
@@ -162,6 +165,10 @@ Look at the main control board for a connector labelled **CN105**.
 
 ### Step 3 — Connect the PCB
 
+> [!WARNING]
+> ⚠️ **The breaker must be OFF for every DIP switch change — no exceptions.**
+> Flip no DIP switch while the heat pump is live: the terminals around the FTC board carry **230 V**, and a slip with the board powered is how boards (and people) get hurt. Power off at the breaker panel and wait until **no LED on the board is still lit** — only then touch a switch ([Section 5](#5-safety-warnings)).
+
 1. Plug the provided cable into the **CN105** port on the heat pump. The plug is keyed — do not force it.
 2. Plug the other end into the **HP** port on the Asgard PCB.
 
@@ -169,14 +176,14 @@ Look at the main control board for a connector labelled **CN105**.
 > **Monitoring only?** If you only want to monitor the heat pump — without a virtual thermostat, or a wired temperature sensor — you do **not** need to do points 3–5. Skip straight to [Step 4 — Mounting](#step-4--mounting) and continue from there.
 3. **[Optional] Virtual thermostat wiring** *(recommended for Auto Adaptive control)*:
    - Zone 1: connect 2 wires from Asgard **R1** to **IN1** on the FTC board. Ensure dip-switch **SW2-1** is in the **ON** position.
-   - Zone 2: connect 2 wires from Asgard **R2** to **IN6** on the FTC board. Ensure dip-switch **SW3-1** is in the **ON** position.
+   - Zone 2 (Optional, if installed): connect 2 wires from Asgard **R2** to **IN6** on the FTC board. Ensure dip-switch **SW3-1** is in the **ON** position.
 4. **[Optional]** Connect a **DS18B20** temperature sensor to the One Wire header (power, data, GND).
 5. **[Optional]** Connect a MelCloud/Procon module to the **SL/PX** proxy port.
 
 > [!TIP]
 > **Migrating from wireless thermostats (CNRF):** ensure **SW1-8** is in the **OFF** position when using virtual thermostats.
 >
-> **Using the wireless thermostat as the temperature source for the virtual thermostat:** leave **SW1-8** in the **ON** position, and on the MRC set *Initial settings → Room sensor settings → Sensor setting → Sensor setting → select* Room RCx.
+> **Using the wireless thermostat as the temperature source for the virtual thermostat:** leave **SW1-8** in the **ON** position, and on the MRC set *Initial settings → Room sensor settings → Sensor setting → Sensor setting → select* Room RCx. Keep it on **MRC** when the wireless thermostat keeps reporting to the heat pump but Asgard reads its **own** sensor instead (scenario **B2**).
 
 ![Schematic](./img/HP-schematic.jpg)
 
@@ -184,8 +191,11 @@ The virtual thermostat can take its room temperature from three sources — the 
 
 | Temperature source for virtual thermostat | **MRC** | **Mitsubishi Wireless thermostat or CNRF** | **Other temp sensor** |
 |---|---|---|---|
-| **DIP switches** | **SW2-1 ON**, **SW1-8 OFF** | **SW2-1 ON**, **SW1-8 ON** | **SW2-1 ON**, **SW1-8 OFF** |
+| **DIP switches** | **SW2-1 ON** (zone 1) / **SW3-1 ON** (zone 2, optional if installed), **SW1-8 OFF** | **SW2-1 ON** (zone 1) / **SW3-1 ON** (zone 2, optional if installed), **SW1-8 ON** | **SW2-1 ON** (zone 1) / **SW3-1 ON** (zone 2, optional if installed), **SW1-8 OFF** |
 | **Master or zone config** <br>*Initial settings → Room sensor settings → Sensor setting → Sensor setting* | **MRC** | **RCx** | **MRC** |
+
+
+⚠️ The DIP switches in the table above are changed **only with the breaker off** — see the warning at the top of [Step 3](#step-3--connect-the-pcb).
 
 The full option list per source lives in [Section 8 — Setup Wizard](#8-setup-wizard).
 
@@ -198,6 +208,38 @@ Secure the Asgard inside the casing with a screw or a 10×2 mm magnet (not suppl
 1. Reattach the front panel.
 2. Switch the power back on at the breaker panel.
 3. After a few seconds, the LED on the Asgard PCB should light up.
+
+### Step 6 — Verify the Zone Wiring
+
+Wired **R1/R2** in [Step 3](#step-3--connect-the-pcb) and want to be sure the wires arrive at the input you assumed? Open the wiring test page:
+
+```
+http://ecodan-heatpump.local/vt-test
+```
+
+Pick the **zone** and the **scenario** you are running — the four combinations of the table in [Step 3](#step-3--connect-the-pcb) — and every screen checks the live signals against what that scenario expects. **A** is pre-selected, so press *Next* if that is your wiring.
+
+The **dip switch of the zone itself is fixed** and is the same in every scenario: **SW2-1 ON** for **zone 1** (relay R1 → **IN1**) and **SW3-1 ON** for **zone 2** (relay R2 → **IN6**). Not a choice — each zone has its own switch, and the switch of the zone you are *not* testing stays OFF unless that zone is wired as well. The table below therefore only lists **SW1-8**, the one switch that does change per scenario.
+
+| Scenario | Temperature source of the virtual thermostat | **SW1-8** | *Master or zone* setting | Asgard room temp source / thermostat source |
+|---|---|---|---|---|
+| **A** | External sensor, no wireless thermostat fitted | **OFF** | MRC | *Asgard Virtual Thermostat* / *Virtual Thermostat Input* or *DS18x20* |
+| **B1** | Mitsubishi wireless thermostat or CNRF | **ON** | Room RCx | *Asgard Virtual Thermostat* / *MRC or RCx* |
+| **B2** | Wireless thermostat keeps reporting to the heat pump, Asgard reads an external sensor | **ON** | MRC | *Asgard Virtual Thermostat* / *Virtual Thermostat Input* or *DS18x20* |
+| **D** | MRC | **OFF** | MRC | *Asgard Virtual Thermostat* / *MRC or RCx* |
+
+The page then walks through that zone, with live values on every screen:
+
+1. **Config** — expected versus actual for the dip switches, the master of the zone, the **thermostat temperature source** of the virtual thermostat, and the **operating mode of the zone** (must be *Heat Flow Temperature* or *Cool Flow Temperature*), plus the value you typed into **Virtual Thermostat Input**, the **mapped value** the thermostat actually uses and the **IN1 / IN6 demand indicator** the heat pump reports for that input. Anything that contradicts the table above is listed as an issue and blocks the next step. The **room temp source** row is information only — hover its **?** : it is the source Auto Adaptive follows (normally *Asgard Virtual Thermostat*), and Auto Adaptive is not part of this wiring test, so it is never checked and never blocks.
+2. **Manual mode** — press **Set zone to OFF**. *Next* stays locked until the board itself reports the zone **OFF**, which is the precondition for driving the contact by hand.
+3. **Contact test** — two buttons under each other: **Turn on heating** and **Turn off heating** (they read **Turn on cooling** / **Turn off cooling** while the zone's thermostat was in cool mode). Press the first and walk to the heat pump: the text next to the button tells you to look at the unit and see that it is really heating. Press the second one and watch the heat pump **stop**. *Next* unlocks only once **both** directions were seen — the wiring is proven in both directions.
+4. **Automatic** — hand the zone back to the virtual thermostat.
+
+
+> [!WARNING]
+> A closed contact is a continuous heat request. The firmware releases it automatically after **15 minutes**, and immediately when the zone's thermostat leaves **OFF**. Never leave the page with the contact closed on purpose.
+
+Zone 2 is only offered on firmware that has the zone 2 relay wired. The MRC *Sensor setting* (MRC vs. RCx) cannot be read from the bus, so set it as the scenario asks and use the reported *master of the zone* to check what the heat pump makes of it.
 
 ---
 
@@ -258,9 +300,9 @@ Choose which thermostat controls your room temperature:
 | Option | Description |
 |--------|-------------|
 | **Asgard Virtual Thermostat** | Asgard drives the heat pump directly through the R1/R2 relays (IN1/IN6). Selecting this shows the required wiring and dip-switch steps (see [Section 6](#6-installation)) and a link to this manual. |
-| **MRC / Wireless Thermostat** | The Mitsubishi main display (MRC) or a wireless thermostat (RCx) keeps control, like in a standard installation. |
+| **No Virtual Thermostat (MRC / Wireless / External Thermostat)** | The Mitsubishi main display (MRC), a wireless thermostat (RCx) or your own external thermostat keeps control of the room temperature, like in a standard installation. |
 
-Depending on your choice, the wizard sets the dashboard's **Use Room Thermostat** switch accordingly (**on** for MRC / wireless, **off** for virtual) and pre-sets the Auto Adaptive sensor sources in the steps that follow — with MRC / wireless the virtual-thermostat options are greyed out and the sources are fixed to **Room Thermostat** + **MRC / Wireless**; with the virtual thermostat the sources default to **Asgard Virtual Thermostat** + **Virtual Thermostat Input** but every option stays selectable (see [Step 4](#step-4--zone-1-sensors)).
+Depending on your choice, the wizard sets the dashboard's **Use Room Thermostat** switch accordingly (**on** for MRC / wireless, **off** for virtual) and pre-sets the Auto Adaptive sensor sources in the steps that follow — with MRC / wireless the virtual-thermostat option is greyed out, the **Temp Sensor Source** row is hidden (it only applies to the virtual thermostat) and the sources are fixed to **Room Thermostat** + **MRC / Wireless**; with the virtual thermostat the sources default to **Asgard Virtual Thermostat** + **Virtual Thermostat Input** but every option stays selectable (see [Step 4](#step-4--zone-1-sensors)).
 
 ### Step 2 — Auto Adaptive
 
@@ -288,7 +330,7 @@ Choose your operating mode and set the safe boundaries for your flow temperature
 
 Configure where the Auto Adaptive algorithm gets its room temperature data for Zone 1.
 
-The available options reflect the thermostat you chose in [Step 1](#step-1--thermostat): with **MRC / wireless thermostat** the virtual-thermostat options are greyed out and the sources are pre-set to **Room Thermostat** + **MRC / Wireless**; with **Asgard virtual thermostat**, **Asgard Virtual Thermostat** + **Virtual Thermostat Input** are pre-selected and all other options stay selectable.
+The available options reflect the thermostat you chose in [Step 1](#step-1--thermostat): with **MRC / wireless thermostat** the virtual-thermostat option is greyed out, the **Temp Sensor Source** row is hidden (it only applies to the virtual thermostat), and the sources are pre-set to **Room Thermostat** + **MRC / Wireless**; with **Asgard virtual thermostat**, **Asgard Virtual Thermostat** + **Virtual Thermostat Input** are pre-selected and all other options stay selectable.
 
 **Room Temp Source:**
 
@@ -302,7 +344,7 @@ If you chose **Asgard Virtual Thermostat**, also set the **Temp Sensor Source** 
 
 | Option | Description |
 |--------|-------------|
-| **Virtual Thermostat Input** | A sensor feeding the temperature via the REST API (e.g. a Home Assistant automation/blueprint). *(Greyed out when MRC / wireless thermostat is selected in Step 1.)* |
+| **Virtual Thermostat Input** | A sensor feeding the temperature via the REST API (e.g. a Home Assistant automation/blueprint). |
 | **DS18x20 (Dallas)** | A wired DS18B20 sensor physically connected to the One Wire header on the Asgard PCB. |
 | **MRC / Wireless** | The room sensor of the Mitsubishi main display — or the wireless RCx thermostat, when routed through the MRC's *Room sensor settings → Room RC zone select*. *Warning: low resolution (0.5 °C steps) — use only if no other sensor is available.* |
 
@@ -330,9 +372,9 @@ The standalone dashboard is served by the device itself at `http://ecodan-heatpu
 |-----|---------|
 | **Monitor** | Live charts — system status timeline, temperatures, compressor frequency, condenser performance, COP stats |
 | **Settings** | All configuration: zones, Auto Adaptive, DHW, Advanced Control |
-| **Misc** | Power / Stand-by, Service Codes and Holiday Mode, plus 1-Wire / DS18x20 probe readings, calibration offsets and role mapping (see [Section 15](#15-misc-tab--power-modes--1-wire-sensors)) |
+| **Misc** | Power / Stand-by, Service Codes and Holiday Mode, Oil Return Boost, plus 1-Wire / DS18x20 probe readings, calibration offsets and role mapping (see [Section 15](#15-misc-tab--power-modes-oil-return--1-wire-sensors)) |
 | **Solver** | ODIN integration — hidden by default, enabled in Advanced Control (see [Section 16](#16-solver-tab-odin-module)) |
-| **System** | Settings backup, firmware updates (OTA), system logs |
+| **System** | Backup / restore (settings and minute archive), firmware updates (OTA), system logs |
 
 ### Header
 
@@ -358,7 +400,7 @@ The firmware version is shown in the top-right corner next to the **last update*
 ### Data storage
 
 - **Live state** is polled from the device every 5 seconds.
-- **Minute-level chart history** is stored on the device for **7 days** — use the Calendar view in Monitor and Solver to browse it.
+- **Minute-level chart history** is stored on the device for **30 days** — use the Calendar view in Monitor and Solver to browse it.
 - **Hourly aggregates** are retained for up to **2 years** and feed the daily physics averages in the Solver tab.
 - **ODIN data** (the last 72 hours of plans, prices, and weather) is cached on the device and survives reboots.
 
@@ -373,7 +415,7 @@ The **Monitor** tab is the main real-time view of your heat pump.
 At the top of the tab you can switch between:
 
 - **Live** — the last 24 hours, continuously updated.
-- **Calendar** — pick a **Date** and a **Range** (1, 2 or 3 days) to browse the stored history (up to 7 days back).
+- **Calendar** — pick a **Date** and a **Range** (1, 2 or 3 days) to browse the stored history (up to 30 days back).
 
 ### System Status Timeline
 
@@ -390,8 +432,11 @@ The main temperature chart with a **Reset Zoom** button:
 | **Z1 Target / Z2 Target** | The room temperature targets set for each zone |
 | **Z1 Current / Z2 Current** | The measured room temperature for each zone |
 | **Z1 Flow Setpoint / Z2 Flow Setpoint** | The flow temperature setpoint being commanded for each zone (dashed) |
+| **DHW Tank** | Domestic hot water tank temperature (dashed) |
 
 The chart is zoomable — drag to select a time range, then use **Reset Zoom** to go back to the full view.
+
+Every legend item is clickable: click one to show or hide that line. Your selection is remembered in the browser and survives reloads.
 
 ### Compressor Frequency
 
@@ -409,13 +454,15 @@ Useful for spotting refrigerant-side issues (e.g. abnormal liquid pipe temperatu
 
 ### Performance
 
-Daily efficiency statistics for each mode:
+Efficiency statistics for each mode:
 
 | Mode | Fields |
 |------|--------|
 | **Heating** | COP, electricity in (kWh) / heat out (kWh) |
 | **Cooling** | COP, electricity in (kWh) / cooling out (kWh) |
 | **DHW** | COP, electricity in (kWh) / heat out (kWh) |
+
+In **Live** mode these are today's running totals, updated continuously. In **Calendar** mode they are the stored end-of-day record for the selected date — the device keeps the last 30 days. A day without a stored record stays blank; the card titles show which date the numbers belong to.
 
 > **Note:** on **FTC5** boards the per-hour energy values are not available (see [Section 2](#2-compatibility--known-limitations)) — daily totals are used as a fallback.
 
@@ -464,6 +511,9 @@ The relay-driven room control that lets Asgard directly signal the heat pump to 
 | **Current / Setpoint** | The live room temperature and a setpoint stepper (0.1 °C steps). |
 | **Hysteresis** | Deadband around the setpoint before the relay switches on/off (0.1–3.0 °C). Wider = fewer on/off cycles but more temperature swing; narrower = tighter control but more cycling. |
 | **Apply Virtual Thermostat Z1** | Saves the mode, sensor source, setpoint, and hysteresis. |
+
+> [!TIP]
+> **Test the virtual thermostat after you configure it.** Open the test page — `http://ecodan-heatpump.local/vt-test`, [Step 6](#step-6--verify-the-zone-wiring) — pick your scenario, and follow it to the end: it checks the dip switches and the IN1 / IN6 demand indicator, then closes the contact by hand so you can watch the heat pump really **start** and **stop**. Run it again after changing the temperature source or the wiring. A closed contact is a continuous heat request: it releases automatically after 15 minutes.
 
 #### Room Thermostat Z1
 
@@ -600,9 +650,9 @@ Protects the compressor from very short run cycles:
 
 ---
 
-## 15. Misc Tab — Power, Modes & 1-Wire Sensors
+## 15. Misc Tab — Power, Modes, Oil Return & 1-Wire Sensors
 
-The **Misc** tab holds the heat-pump switches that don't belong to a zone, plus the **1-Wire / DS18x20 temperature probes** on the Asgard 1-Wire bus — **Sensor 0 … Sensor 5**, one sub-card each, reading in the sub-card header. A probe that isn't on the bus reads **—**; the tab is always in the navigation bar.
+The **Misc** tab holds the heat-pump switches that don't belong to a zone, the **Oil Return Boost** card, plus the **1-Wire / DS18x20 temperature probes** on the Asgard 1-Wire bus — **Sensor 0 … Sensor 5**, one sub-card each, reading in the sub-card header. A probe that isn't on the bus reads **—**; the tab is always in the navigation bar.
 
 ### Power & Modes
 
@@ -611,6 +661,23 @@ The **Misc** tab holds the heat-pump switches that don't belong to a zone, plus 
 | **Power** | Power On / Stand-by for the whole heat pump. |
 | **Service Codes** | Enables service-codes mode to read additional diagnostic sensors (compressor starts, pipe temperatures, super/subcool, fan speed). **Turn OFF before manually reading codes from your MRC display** and turn back ON when done. Always return to the MRC main screen before toggling — service codes will not work otherwise. |
 | **Holiday Mode** | Enables Holiday Mode on the heat pump, overriding normal scheduling. |
+
+### Oil Return Boost
+
+*For split units — on a monobloc the card shows a note and the controls are disabled.*
+
+After the compressor has heated for many hours at low speed, oil migrates out of it and into the circuit. When triggered, Asgard briefly lifts the heating flow target so the compressor steps up and carries the oil back — the manufacturer's "oil return" routine, implemented as a flow-target floor. It only acts while heating with Auto-Adaptive active, and never above the zone's maximum flow temperature.
+
+| Control | Description |
+|---------|-------------|
+| **Enable** | Master switch for the oil-return routine. |
+| **Low Speed Threshold** | Compressor frequency (Hz) below which running counts toward the low-speed accumulator. Any run at or above it resets the count. |
+| **Low Speed Hours** | Cumulative low-speed heating hours that trigger a boost. A compressor stop longer than 10 minutes resets the count — the restart ramp already returns oil. |
+| **Boost Duration** | How long the flow-target floor stays active once triggered (manufacturer routines run about 5 minutes). |
+| **Flow Target Bump** | During the boost the flow target is floored at the current target plus this bump (0.5 °C steps), capped by the zone maximum flow temperature. |
+| **Min Interval** | Fixed 12 h minimum gap between boosts — not editable by design. |
+
+The card also shows the live status — **Off**, **Armed** (enabled, accumulating) or **Boosting** — and the current low-speed hour accumulator.
 
 ### 1-Wire Temperature Probes
 
@@ -628,10 +695,10 @@ The **What the roles read** block lists what each role currently resolves to, gr
 | **Zone 1** | **Sensor** is the Asgard Virtual Thermostat input for zone 1 (`DS18x20 Virtual Thermostat input z1`), so mapping a probe there is what makes it that zone's room sensor; **Feed** / **Return** are the temperatures you clamp on that zone's own pipes. |
 | **Zone 2** | the same three for zone 2. |
 
-A mapped **Feed** / **Return** probe wins wherever that temperature is used: Auto-Adaptive, the flow-setpoint guards, the defrost lock and the reported temperatures read the probe instead of the heat pump's thermistor. The heat-pump pair swaps over as a whole — the output-power estimate subtracts one sensor from the other, so a lone mapped probe is never mixed with the bus thermistor. Whether Asgard works from *zone* temperatures at all stays what the controller says (SW2-7, or a mixing tank with zone thermistors): on a system without them it keeps using the heat-pump feed / return and the zone probe only reports. Unmapping hands every reading back to the bus on the next cycle. Every probe stays available under its own name (`DS18x20 Sensor N`), mapped or not, and the heat pump's own entities (`hp_feed_temp`, `z1_feed_temp`, …) keep reporting what the bus says.
+A mapped **Feed** / **Return** probe wins wherever that temperature is used: Auto-Adaptive, the flow-setpoint guards and the reported temperatures read the probe instead of the heat pump's thermistor. The heat-pump pair swaps over as a whole — the output-power estimate subtracts one sensor from the other, so a lone mapped probe is never mixed with the bus thermistor. Whether Asgard works from *zone* temperatures at all stays what the controller says (SW2-7, or a mixing tank with zone thermistors): on a system without them it keeps using the heat-pump feed / return and the zone probe only reports. Unmapping hands every reading back to the bus on the next cycle. Every probe stays available under its own name (`DS18x20 Sensor N`), mapped or not, and the heat pump's own entities (`hp_feed_temp`, `z1_feed_temp`, …) keep reporting what the bus says.
 
 > [!NOTE]
-> An offset belongs to the probe, not to the role: move the probe to another role and the correction travels with it. Offsets take effect on the next probe read (5 s) and survive a reboot; both the offsets and the mapping are part of the **Settings Backup** on the System tab (see [Section 17](#17-system-tab)).
+> An offset belongs to the probe, not to the role: move the probe to another role and the correction travels with it. Offsets take effect on the next probe read (5 s) and survive a reboot; both the offsets and the mapping are part of the settings backup on the System tab (see [Section 17](#17-system-tab)).
 >
 > Sensor numbers follow the probe's position on the bus (the first six devices, ordered by ROM code), not where the wire is plugged in. After adding or swapping a probe, check the role mapping again — the devices after the one you changed can shift by one.
 
@@ -721,16 +788,22 @@ The bottom of the tab shows the day's plan and reality side by side (24 h, or th
 
 ## 17. System Tab
 
-The **System** tab holds device maintenance: settings backup, firmware, and logs.
+The **System** tab holds device maintenance: backup and restore, firmware, and logs.
 
-### Settings Backup
+### Backup / Restore
 
-Saves **every** Settings, Misc and Solver tab value (numbers, switches, sliders, selects) to a JSON file — or restores them from a previously saved file.
+Two kinds of data, each saved to a file and restored from one:
 
-- **Save Settings** — downloads the current configuration as JSON (a snapshot with the device's firmware version and timestamp).
-- **Restore Settings** — pick a JSON file; all matching values are re-applied to the device.
+| Button | Description |
+|--------|-------------|
+| **Save Settings** | Downloads **every** Settings, Misc and Solver tab value (numbers, switches, sliders, selects) as JSON, tagged with the firmware version and the time of the snapshot. |
+| **Restore Settings** | Pick a JSON file; all matching values are re-applied to the device. |
+| **Backup Minutes** | Downloads the minute archive — one record per minute for 30 days: feed and return temperatures, zone setpoints and currents, flow targets, compressor frequency, consumption and production, defrost and mode flags — as an `asgard_minutes_<stamp>.bin` file. Records captured in the last minutes, still waiting to reach flash, are included. |
+| **Restore Minutes** | Pick such a `.bin` file; it **replaces** the device's own minute archive. A file holding more minutes than this device's archive fits keeps its newest ones — the oldest that do not fit are reported as dropped. |
 
-Use this before flashing new firmware, or when moving to a replacement PCB — all your Auto Adaptive, DHW, and Solver tuning transfers in one file.
+Use the settings backup before flashing new firmware, or when moving to a replacement PCB — all your Auto Adaptive, DHW, and Solver tuning transfers in one file. The minute archive is what the Monitor and Solver calendar charts read (see [Section 10](#10-monitor-tab)), so back it up when the history matters: a file restored on another device shows up in its charts as its own history.
+
+> A restore only ever lands a complete file: an upload that is cut off, or a file the device does not recognise as its own minute archive, is refused and leaves the stored history untouched.
 
 ### Firmware
 
@@ -763,7 +836,7 @@ By default, Asgard ships with **English** firmware for a **single-zone** setup. 
 2. Open the dashboard and go to the **System** tab → **Firmware** → **Manual Firmware Upload**, or press **Check for Update** if the new release is the latest.
 3. Asgard updates and restarts automatically.
 
-> **Tip:** use **Settings Backup → Save Settings** before changing the zone variant, then restore the file afterwards.
+> **Tip:** use **Backup / Restore → Save Settings** before changing the zone variant, then restore the file afterwards.
 
 ### USB Recovery
 
@@ -814,6 +887,21 @@ curl -X POST "http://ecodan-heatpump.local/number/Virtual%20Thermostat%20Input%2
 
 This is how the **Home Assistant / REST API** room-temperature source works (see [Section 12](#12-settings--auto-adaptive)) — a small automation that pushes your best room sensor's value into `Virtual Thermostat Input z1` (or `z2`) every minute is a complete integration.
 
+### Dashboard endpoints
+
+The web dashboard's own endpoints are open too — the two below are the same calls the **Backup / Restore** card makes, so an automation can keep off-device copies of the archive:
+
+| Operation | URL |
+|-----------|-----|
+| Minute archive as a file | `GET /dashboard/export/minutes` — 64-byte container header, then one 64-byte record per minute, oldest first |
+| Restore the minute archive | `POST /dashboard/import/minutes` with that file as the raw body (`Content-Type: application/octet-stream`) — answers `{"imported":…,"source_count":…,"dropped_oldest":…}` |
+
+```bash
+curl -o asgard_minutes.bin "http://ecodan-heatpump.local/dashboard/export/minutes"
+curl -X POST --data-binary @asgard_minutes.bin \
+     -H "Content-Type: application/octet-stream" \
+     "http://ecodan-heatpump.local/dashboard/import/minutes"
+```
 
 ---
 
@@ -846,7 +934,7 @@ Use this checklist after first-time setup to confirm everything is configured co
 - [ ] (Optional) **Legionella Prevention** enabled with a sensible setpoint
 - [ ] (Optional) **Solver tab** enabled and ODIN connected
 - [ ] Go to the **Monitor** tab — data is appearing in the charts
-- [ ] (Optional) **System → Settings Backup** — save your first configuration snapshot
+- [ ] (Optional) **System → Backup / Restore** — save your first configuration snapshot
 
 ---
 

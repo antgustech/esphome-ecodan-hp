@@ -1,5 +1,6 @@
 #include "ecodan.h"
 #include <string>
+#include <cmath>
 #include <algorithm>
 
 namespace esphome {
@@ -34,6 +35,14 @@ namespace ecodan
         return fault_code;
     }
 
+    inline float thermistor_temp(Message& res, size_t index, uint8_t open_max, uint8_t short_min) {
+        const uint8_t ad = res[index + 2];
+        if (ad <= open_max || ad >= short_min) {
+            return NAN;
+        }
+        return res.get_float16(index);
+    }
+
     inline void sync_mode_select(select::Select* select_cmp, Status::HpMode current_mode) {
         if (select_cmp == nullptr)
             return;
@@ -56,6 +65,15 @@ namespace ecodan
 
     void EcodanHeatpump::handle_get_response(Message& res)
     {
+        // A slave request we forwarded is answered by this same response: retire
+        // its slot, otherwise it keeps re-asking a question already answered.
+        if (!cmdQueue.empty()) {
+            auto& head = cmdQueue.front();
+            if (head.last_sent_time != 0 && head.message.type() != MsgType::SET_CMD &&
+                head.message.payload_type<uint8_t>() == res.payload_type<uint8_t>())
+                cmdQueue.pop_front();
+        }
+
         switch (res.payload_type<GetType>())
         {
         case GetType::SERVICE_REQUEST_CODE:
@@ -117,17 +135,28 @@ namespace ecodan
             break;
         case GetType::DATETIME_FIRMWARE:
             {
+                // The FTC clock publishes hour==24 for a poll cycle or two
+                // around its own midnight (observed: 26-11-05 24:00:05); mktime()
+                // would roll that into the next day, or the day after when the
+                // day byte already advanced (issue #456). Clamp to end of the
+                // raw day so the day key follows the day byte.
+                uint8_t hour = res[4], min = res[5], sec = res[6];
+                if (hour > 23) {
+                    hour = 23; min = 59; sec = 59;
+                    ESP_LOGI("ecodan.trace", "clock hour out of range, clamped to 23:59:59: %04d-%02d-%02d %02d:%02d:%02d",
+                             2000 + res[1], res[2], res[3], res[4], res[5], res[6]);
+                }
                 if (res[1] + 100 != status.ControllerDateTime.tm_year || res[2] != status.ControllerDateTime.tm_mon + 1 || res[3] != status.ControllerDateTime.tm_mday) {
-                    ESP_LOGI(TAG, "Date %04d-%02d-%02d, bytes %02X %02X %02X %02X %02X %02X %02X %02X, stored %04d-%02d-%02d",
+                    ESP_LOGI("ecodan.trace", "Date %04d-%02d-%02d, bytes %02X %02X %02X %02X %02X %02X %02X %02X, stored %04d-%02d-%02d",
                              2000 + res[1], res[2], res[3], res[1], res[2], res[3], res[4], res[5], res[6], res[7], res[8],
                              1900 + status.ControllerDateTime.tm_year, status.ControllerDateTime.tm_mon + 1, status.ControllerDateTime.tm_mday);
                 }
                 status.ControllerDateTime.tm_year = 100 + res[1];
                 status.ControllerDateTime.tm_mon = res[2] - 1;
                 status.ControllerDateTime.tm_mday = res[3];
-                status.ControllerDateTime.tm_hour = res[4];
-                status.ControllerDateTime.tm_min = res[5];
-                status.ControllerDateTime.tm_sec = res[6];                    
+                status.ControllerDateTime.tm_hour = hour;
+                status.ControllerDateTime.tm_min = min;
+                status.ControllerDateTime.tm_sec = sec;
                 status.ControllerDateTime.tm_isdst = -1; 
                 mktime(&status.ControllerDateTime);
 
@@ -164,6 +193,8 @@ namespace ecodan
         case GetType::DHW_STATE:
             // 6 = heat source , 0x0 = heatpump, 0x1 = screw in heater, 0x2 = electric heater..
             status.HeatSource = res[6];
+            // Byte 5 is the limit the FTC really sends outdoors, so it also shows its own overrides.
+            status.CapacityLimitActiveIndex = res[5];
             // 0 = normal, 1 = hp phase, 2 = heater phase
             //status.DhwStage = res[7];
             publish_state("heat_source", static_cast<float>(status.HeatSource));
@@ -183,8 +214,9 @@ namespace ecodan
             status.Zone2FlowTemperatureSetPoint = res.get_float16(7);
             status.LegionellaPreventionSetPoint = res.get_float16(9);
             status.DhwTemperatureDrop = res.get_float8_v2(11);
-            status.MaximumFlowTemperature = res.get_float8_v2(12);
-            status.MinimumFlowTemperature = res.get_float8_v2(13);
+
+            status.MaximumFlowTemperature = res[12] >= 40 ? res.get_float8_v2(12) : NAN;
+            status.MinimumFlowTemperature = res[13] >= 40 ? res.get_float8_v2(13) : NAN;
 
             publish_state("z1_room_temp_target", status.Zone1SetTemperature);
             publish_state("z2_room_temp_target", status.Zone2SetTemperature);
@@ -211,10 +243,10 @@ namespace ecodan
             //ESP_LOGE(TAG, "0x0b offset 10: \t%f (v1), \t%f (v2), \t%f (v3)", res.get_float8(10), res.get_float8_v2(10), res.get_float8_v3(10));
             break;
         case GetType::TEMPERATURE_STATE_A:
-            status.HpFeedTemperature = res.get_float16(1);
-            status.HpReturnTemperature = res.get_float16(4);
-            status.DhwTemperature = res.get_float16(7);
-            status.DhwSecondaryTemperature = res.get_float16(10); 
+            status.HpFeedTemperature = thermistor_temp(res, 1, 11, 226);
+            status.HpReturnTemperature = thermistor_temp(res, 4, 11, 226);
+            status.DhwTemperature = thermistor_temp(res, 7, 11, 226);
+            status.DhwSecondaryTemperature = thermistor_temp(res, 10, 11, 226);
 
             // First 0x17 status frame = status is populated (consumed by the
             // ODIN forwarder's publish gate).
@@ -230,11 +262,10 @@ namespace ecodan
             //ESP_LOGE(TAG, "Feed: %.2f°C vs %.2f°C, Return: %.2f°C vs %.2f°C", res.get_float8_v4(3), status.HpFeedTemperature, res.get_float8_v4(6), status.HpReturnTemperature);
             break;
         case GetType::TEMPERATURE_STATE_B:
-            status.Z1FeedTemperature = res.get_float16(1);
-            status.Z1ReturnTemperature = res.get_float16(4);
-
-            status.Z2FeedTemperature = res.get_float16(7);
-            status.Z2ReturnTemperature = res.get_float16(10);
+            status.Z1FeedTemperature = thermistor_temp(res, 1, 11, 226);
+            status.Z1ReturnTemperature = thermistor_temp(res, 4, 11, 226);
+            status.Z2FeedTemperature = thermistor_temp(res, 7, 11, 226);
+            status.Z2ReturnTemperature = thermistor_temp(res, 10, 11, 226);
 
             publish_state("z1_feed_temp", status.Z1FeedTemperature);
             publish_state("z1_return_temp", status.Z1ReturnTemperature);
@@ -242,19 +273,23 @@ namespace ecodan
             publish_state("z2_return_temp", status.Z2ReturnTemperature);                                  
             break;
         case GetType::TEMPERATURE_STATE_C:
-            status.BoilerFlowTemperature = res.get_float16(1);
-            status.BoilerReturnTemperature = res.get_float16(4);
+            status.BoilerFlowTemperature = thermistor_temp(res, 1, 2, 238);
+            status.BoilerReturnTemperature = thermistor_temp(res, 4, 2, 238);
             publish_state("boiler_flow_temp", status.BoilerFlowTemperature);
             publish_state("boiler_return_temp", status.BoilerReturnTemperature);   
             break;
         case GetType::TEMPERATURE_STATE_D:
-            status.MixingTankTemperature = res.get_float16(1);
-            if (res[4] == 0x0f && res[5] == 0xd9) {
-                // stuck at 40.57 -> read condensing temp at byte 6
-                status.HpRefrigerantCondensingTemperature = res.get_float8_v3(6);
-            }
-            else {
-                status.HpRefrigerantCondensingTemperature = res.get_float16_signed(4);
+            status.MixingTankTemperature = thermistor_temp(res, 1, 2, 238);
+            {
+                const uint8_t ad = res[6];
+                if (ad == 0 || ad >= 231) {
+                    status.HpRefrigerantCondensingTemperature = NAN;
+                } else {
+                    const float from_word = res.get_float16_signed(4);
+                    const float from_ad = res.get_float8_v3(6);
+                    status.HpRefrigerantCondensingTemperature =
+                        (std::fabs(from_word - from_ad) <= 3.0f) ? from_word : from_ad;
+                }
             }
             publish_state("mixing_tank_temp", status.MixingTankTemperature);
             publish_state("hp_refrigerant_condensing_temp", status.HpRefrigerantCondensingTemperature);
@@ -373,8 +408,8 @@ namespace ecodan
         {   
             status.WaterPump4Active = res[1] != 0;
             publish_state("status_water_pump_4", status.WaterPump4Active);
-            // byte 8 - Z1  Mixing valve step
-            status.MixingValveStep = res[8];   
+            // byte 8 - Z1  Mixing valve step (the heat pump's own valve is 0x0A byte 10)
+            status.MixingValveStepZ1 = res[8];   
             publish_state("mixing_valve_step_z1", static_cast<float>(status.MixingValveStepZ1));
             //ESP_LOGI(TAG, res.debug_dump_packet().c_str());
         }
@@ -493,7 +528,7 @@ namespace ecodan
             publish_state("status_zone2_enabled", status.has_2zones());
             break;
         default:
-            ESP_LOGI(TAG, "Unknown response type received on serial port: %u", static_cast<uint8_t>(res.payload_type<GetType>()));
+            ESP_LOGI(TAG, "Unhandled msg received: %u", static_cast<uint8_t>(res.payload_type<GetType>()));
             //ESP_LOGE(TAG, res.debug_dump_packet().c_str());
             break;
         }
@@ -501,9 +536,16 @@ namespace ecodan
 
     void EcodanHeatpump::handle_connect_response(Message& res)
     {
-        ESP_LOGI(TAG, "connection reply received from heat pump");
-
-        connected = true;
+        if (last_session_cmd_connect_.load())
+        {
+            ESP_LOGI(TAG, "connection reply received from heat pump");
+            connected = true;
+        }
+        else
+        {
+            ESP_LOGI(TAG, "disconnect acknowledged by heat pump");
+            connected = false;
+        }
     }
 
     void EcodanHeatpump::handle_response(Message& res) {
@@ -528,8 +570,9 @@ namespace ecodan
     void EcodanHeatpump::handle_set_response(Message& res)
     {
         //ESP_LOGW(TAG, res.debug_dump_packet().c_str());
-        if (!cmdQueue.empty())
-            cmdQueue.pop();
+        // A late or duplicate SET ack must not retire a waiting GET (#499).
+        if (!cmdQueue.empty() && cmdQueue.front().message.type() == MsgType::SET_CMD)
+            cmdQueue.pop_front();
 
         if (res.type() != MsgType::SET_RES)
         {

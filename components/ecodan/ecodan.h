@@ -5,7 +5,7 @@
 #include <chrono>
 #include <optional>
 #include <atomic>
-#include <queue>
+#include <deque>
 
 #include "esphome.h"
 #include "esphome/core/component.h"
@@ -28,6 +28,7 @@
 
 #include "proto.h"
 #include "status.h"
+#include "cache.h"
 
 namespace esphome {
 namespace ecodan 
@@ -37,7 +38,9 @@ namespace ecodan
     struct QueuedCommand {
         Message message;
         int retries = 0;
-        unsigned long last_sent_time = 0; 
+        unsigned long last_sent_time = 0;
+        int max_retries = 30;   // slave frames give up long before our own polling
+        bool from_slave = false;  // queued by handle_proxy_message
     };
 
     class EcodanHeatpump : public PollingComponent {
@@ -90,6 +93,9 @@ namespace ecodan
         void set_hp_mode(uint8_t mode, esphome::ecodan::Zone zone);
         void set_controller_mode(CONTROLLER_FLAG flag, bool on);
         void set_mrc_mode(Status::MRC_FLAG flag);
+        // Caps the outdoor compressor (0 = stop, 10..90, 100 = none); the FTC keeps it until it reboots, so resend it.
+        void set_capacity_limit(uint8_t percent);
+        uint8_t get_capacity_limit() const { return capacity_limit_percent_; }
         void set_svc_state_before_lockout(CONTROLLER_FLAG flag) { serverControlFlagBeforeLockout = flag; }
         void reset_svc_state_before_lockout() { serverControlFlagBeforeLockout.reset(); }
         void set_specific_heat_constant(float newConstant) { specificHeatConstantOverride = newConstant; }
@@ -146,14 +152,32 @@ namespace ecodan
         uint8_t activeRequestCodeRetries = 0;
 
         std::optional<CONTROLLER_FLAG> serverControlFlagBeforeLockout = {};
-        std::queue<QueuedCommand> cmdQueue;
+        uint8_t capacity_limit_percent_ = 100;
+        std::deque<QueuedCommand> cmdQueue;
 
         std::atomic<std::chrono::steady_clock::time_point> last_proxy_activity_;
+        // A 35-type round at this rate matches the adapter's own sweep rate.
+        static constexpr uint32_t PROXY_POLL_INTERVAL_MS = 600;
+        uint32_t last_proxy_status_poll_ms_ = 0;
+
+        static constexpr uint32_t PENDING_TIMEOUT_MS = 1000;
+        std::atomic<uint8_t> pending_res_type_{0};
+        std::atomic<uint8_t> pending_payload_type_{0};
+        std::atomic<uint32_t> pending_sent_ms_{0};
+        std::atomic<uint8_t> pending_from_slave_{0};
+        ResponseCache response_cache_;
+        // Our WP session is always (re)established by handle_loop; the slave
+        // connecting to us needs no separate trigger.
+        std::atomic<bool> last_session_cmd_connect_{false};
         TaskHandle_t serial_io_task_handle_ = nullptr;
+        std::atomic<bool> io_pause_{false};
+        std::atomic<bool> io_paused_ack_{false};
         QueueHandle_t rx_message_queue_ = nullptr;
+        QueueHandle_t proxy_msg_queue_ = nullptr;
         SemaphoreHandle_t uart_tx_mutex_ = nullptr;
 
-        bool serial_tx(Message& msg);
+        void on_shutdown() override;
+        bool serial_tx(Message& msg, bool from_slave = false);
         
         bool disconnect();
         void reset_connection() {
@@ -162,6 +186,11 @@ namespace ecodan
 
             connected = false;
             initialCount = 0;
+            // Commands queued for the closed session are dead weight: their
+            // acks can never arrive, so drop them instead of burning retries.
+            while (!cmdQueue.empty())
+                cmdQueue.pop_front();
+
             disconnect();
         };
         bool initialCmdCompleted() { return initialCount == 3; };
@@ -178,8 +207,15 @@ namespace ecodan
 
         void proxy_ping();
         bool proxy_available();
+        void mark_request_pending(Message& msg, bool from_slave);
+        void clear_request_pending();
+        bool request_in_flight();
+        bool shadow_connected();
         void serial_io_task();
         void process_serial_byte(uint8_t byte, Message& buffer, bool is_proxy_message);
+        void write_proxy(const uint8_t *data, size_t len);
+        bool enqueue_proxy_msg(Message& msg);
+        void handle_proxy_message(Message& msg);
         
         static void serial_io_task_trampoline(void *arg) {
             static_cast<EcodanHeatpump*>(arg)->serial_io_task();

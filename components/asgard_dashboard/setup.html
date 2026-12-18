@@ -196,8 +196,8 @@
             </div>
             <div style="height: 12px;"></div>
             <div class="option-card" id="opt-mrc" onclick="selectThermostat('mrc')">
-                <div class="opt-title">MRC / Wireless Thermostat</div>
-                <div class="opt-desc">The Mitsubishi main display (MRC) or a wireless thermostat (RCx) keeps control of the heat pump, like in a standard installation.</div>
+                <div class="opt-title">No Virtual Thermostat (MRC / Wireless / External Thermostat)</div>
+                <div class="opt-desc">The Mitsubishi main display (MRC), a wireless thermostat (RCx) or your own external thermostat keeps control of the room temperature, like in a standard installation.</div>
             </div>
 
             <div class="info-box" id="info-virtual" style="display: none;">
@@ -213,7 +213,7 @@
                 Full installation and dip-switch details: <a href="https://github.com/gekkekoe/esphome-ecodan-hp/blob/main/asgard/manual.md" target="_blank" style="color: var(--accent);">Asgard manual</a>
             </div>
             <div class="info-box" id="info-mrc" style="display: none; border-color: var(--warn); color: var(--warn);">
-                <b>Use Room Thermostat</b> will be enabled on the dashboard, activating the MRC / wireless thermostat panel. Set your room setpoints on the MRC or wireless thermostat.
+                <b>Use Room Thermostat</b> will be enabled on the dashboard, activating the MRC / wireless thermostat panel. Set your room setpoints on the MRC, the wireless thermostat or your own external thermostat.
                 <br><br><b>Note:</b> the MRC and RCx sensors report in 0.5 °C steps, which limits Auto Adaptive accuracy.
             </div>
         </div>
@@ -250,11 +250,11 @@
             <div class="sub-label">Zone 1 Limits</div>
             <div id="z1-heat-settings">
                 <div class="ctrl-row">
-                    <span class="ctrl-label">Max Heating Flow Z1 (°C)</span>
+                    <span class="ctrl-label">Z1 Max Heating Flow (°C)</span>
                     <input type="number" id="w-max-flow-z1" class="ctrl-input" value="45.0" step="0.5">
                 </div>
                 <div class="ctrl-row">
-                    <span class="ctrl-label">Min Heating Flow Z1 (°C)</span>
+                    <span class="ctrl-label">Z1 Min Heating Flow (°C)</span>
                     <input type="number" id="w-min-flow-z1" class="ctrl-input" value="25.0" step="0.5">
                 </div>
             </div>
@@ -265,7 +265,7 @@
                     <input type="number" id="w-cool-start-z1" class="ctrl-input" value="20.0" step="0.5">
                 </div>
                 <div class="ctrl-row">
-                    <span class="ctrl-label">Min Cooling Flow Z1 (°C)</span>
+                    <span class="ctrl-label">Z1 Min Cooling Flow (°C)</span>
                     <input type="number" id="w-cool-min-z1" class="ctrl-input" value="18.0" step="0.5">
                 </div>
             </div>
@@ -284,11 +284,11 @@
                 <div class="sub-label">Zone 2 Limits</div>
                 <div id="z2-heat-settings">
                     <div class="ctrl-row">
-                        <span class="ctrl-label">Max Heating Flow Z2 (°C)</span>
+                        <span class="ctrl-label">Z2 Max Heating Flow (°C)</span>
                         <input type="number" id="w-max-flow-z2" class="ctrl-input" value="45.0" step="0.5">
                     </div>
                     <div class="ctrl-row">
-                        <span class="ctrl-label">Min Heating Flow Z2 (°C)</span>
+                        <span class="ctrl-label">Z2 Min Heating Flow (°C)</span>
                         <input type="number" id="w-min-flow-z2" class="ctrl-input" value="25.0" step="0.5">
                     </div>
                 </div>
@@ -305,7 +305,7 @@
             <div class="step-desc">Configure where the Auto Adaptive algorithm gets its room temperature data for Zone 1.</div>
             
             <div class="ctrl-row">
-                <span class="ctrl-label param-label">Room Temp Source Z1<span class="tip-icon">?</span><span class="tip-box">The room temperature source used by Auto Adaptive (compared against the setpoint).</span></span>
+                <span class="ctrl-label param-label">Z1 Room Temp Source<span class="tip-icon">?</span><span class="tip-box">The room temperature source used by Auto Adaptive (compared against the setpoint).</span></span>
                 <select id="w-room-src-z1" class="ctrl-select">
                     <option value="0">Room Thermostat</option>
                     <option value="1">Home Assistant / REST API</option>
@@ -313,8 +313,8 @@
                 </select>
             </div>
             
-            <div class="ctrl-row">
-                <span class="ctrl-label param-label">Temp Sensor Source Z1<span class="tip-icon">?</span><span class="tip-box">The temperature sensor source for the Asgard Virtual Thermostat.</span></span>
+            <div class="ctrl-row" id="row-temp-src-z1">
+                <span class="ctrl-label param-label">Z1 Temp Sensor Source<span class="tip-icon">?</span><span class="tip-box">The temperature sensor source for the Asgard Virtual Thermostat.</span></span>
                 <select id="w-temp-src-z1" class="ctrl-select" onchange="toggleApiInfo('z1')">
                     <option value="0">Virtual Thermostat Input</option>
                     <option value="1">DS18x20 (Dallas)</option>
@@ -337,7 +337,7 @@
             
             <div id="z2-sensor-fields" style="opacity: 0.3; pointer-events: none; transition: 0.3s;">
                 <div class="ctrl-row">
-                    <span class="ctrl-label param-label">Room Temp Source Z2<span class="tip-icon">?</span><span class="tip-box">The room temperature source used by Auto Adaptive (compared against the setpoint).</span></span>
+                    <span class="ctrl-label param-label">Z2 Room Temp Source<span class="tip-icon">?</span><span class="tip-box">The room temperature source used by Auto Adaptive (compared against the setpoint).</span></span>
                     <select id="w-room-src-z2" class="ctrl-select">
                         <option value="0">Room Thermostat</option>
                         <option value="1">Home Assistant / REST API</option>
@@ -345,8 +345,8 @@
                     </select>
                 </div>
                 
-                <div class="ctrl-row">
-                    <span class="ctrl-label param-label">Temp Sensor Source Z2<span class="tip-icon">?</span><span class="tip-box">The temperature sensor source for the Asgard Virtual Thermostat.</span></span>
+                <div class="ctrl-row" id="row-temp-src-z2">
+                    <span class="ctrl-label param-label">Z2 Temp Sensor Source<span class="tip-icon">?</span><span class="tip-box">The temperature sensor source for the Asgard Virtual Thermostat.</span></span>
                     <select id="w-temp-src-z2" class="ctrl-select" onchange="toggleApiInfo('z2')">
                         <option value="0">Virtual Thermostat Input</option>
                         <option value="1">DS18x20 (Dallas)</option>
@@ -468,8 +468,9 @@
 
     // STEP 0: thermostat choice. Applied to the sensor steps (Zone 1 & 2):
     // - MRC / wireless: Room Temp Source = Room Thermostat (0), Temp Sensor
-    //   Source = MRC / Wireless (2), and the virtual-thermostat options are
-    //   disabled — they cannot work without the R1/R2 relay wiring.
+    //   Source = MRC / Wireless (2); the virtual-thermostat option is disabled
+    //   and the whole Temp Sensor Source row is hidden — neither applies
+    //   without the R1/R2 relay wiring.
     // - Virtual: Room Temp Source = Asgard Virtual Thermostat (2), Temp Sensor
     //   Source = Virtual Thermostat Input (0); every option stays selectable.
     function selectThermostat(choice) {
@@ -503,6 +504,12 @@
             // require the R1/R2 relays — unusable with the MRC / wireless.
             setOptionDisabled(roomSrc, "2", isMrc);
             setOptionDisabled(tempSrc, "0", isMrc);
+
+            // The virtual-thermostat temperature source only exists with the
+            // virtual thermostat — hidden when the MRC / wireless thermostat is
+            // in control. The select keeps its forced value so it is still saved.
+            const tempRow = document.getElementById(`row-temp-src-${zone}`);
+            if (tempRow) tempRow.style.display = isMrc ? 'none' : '';
 
             if (isMrc) {
                 roomSrc.value = "0";   // Room Thermostat
@@ -603,9 +610,13 @@
         const apiBox = document.getElementById(`info-api-${zone}`);
         const mrcBox = document.getElementById(`info-mrc-${zone}`);
         
+        // Both boxes describe the virtual-thermostat sensor source: with the
+        // MRC / wireless thermostat that row is hidden, so the hints go with it.
+        const row = document.getElementById(`row-temp-src-${zone}`);
+        const visible = !row || row.style.display !== 'none';
         if (apiBox && mrcBox) {
-            apiBox.style.display = (val === "0") ? "block" : "none";
-            mrcBox.style.display = (val === "2") ? "block" : "none";
+            apiBox.style.display = (visible && val === "0") ? "block" : "none";
+            mrcBox.style.display = (visible && val === "2") ? "block" : "none";
         }
     }
 

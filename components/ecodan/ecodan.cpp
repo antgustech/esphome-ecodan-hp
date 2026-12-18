@@ -11,6 +11,12 @@ namespace ecodan
             ESP_LOGE(TAG, "Could not create rx_message_queue");
         }
 
+        // slave requests routed to the main-loop sequencer (single bus owner)
+        this->proxy_msg_queue_ = xQueueCreate(6, sizeof(Message));
+        if (this->proxy_msg_queue_ == nullptr) {
+            ESP_LOGE(TAG, "Could not create proxy_msg_queue");
+        }
+
         // write mutex uart tx
         this->uart_tx_mutex_ = xSemaphoreCreateMutex();
         if (this->uart_tx_mutex_ == nullptr) {
@@ -38,6 +44,15 @@ namespace ecodan
             configMAX_PRIORITIES - 1, &this->serial_io_task_handle_,
             task_core_id // pin to other core than esphome if available
         );
+    }
+
+    void EcodanHeatpump::on_shutdown() {
+        this->io_pause_.store(true);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (!this->io_paused_ack_.load() && std::chrono::steady_clock::now() < deadline)
+            vTaskDelay(pdMS_TO_TICKS(2));
+        if (!this->io_paused_ack_.load())
+            ESP_LOGW(TAG, "on_shutdown: serial_io_task did not acknowledge pause in time");
     }
 
 
@@ -107,9 +122,9 @@ namespace ecodan
                 ESP_LOGI(TAG, "Proxy UART not configured for 2400/9600 8E1. This may not work...");
             }
         }
-        else if (!is_connected()){
+
+        if (!is_connected())
             begin_connect();
-        }
 
         return true;
     }
@@ -143,6 +158,13 @@ namespace ecodan
             handle_response(received_message);
             received_message.reset();
         }
+
+        // Slave requests parked by the serial task: run them through our own
+        // queues here so the main loop stays the only sender to the FTC.
+        while (xQueueReceive(this->proxy_msg_queue_, &received_message, (TickType_t)0) == pdTRUE) {
+            handle_proxy_message(received_message);
+            received_message.reset();
+        }
         
         auto now = std::chrono::steady_clock::now();
         if (now - last_response > std::chrono::seconds(60*2))
@@ -157,30 +179,31 @@ namespace ecodan
     {        
         if (!is_connected() && uart_)
         {
-            if (proxy_available()) {
-                // re-use previous connect
-                dispatch_next_cmd();
-            }
-            else {
-                static auto last_attempt = std::chrono::steady_clock::now();
-                auto now = std::chrono::steady_clock::now();
-                if (now - last_attempt > std::chrono::seconds(5))
+            // We always (re)establish our own connection to the heatpump,
+            // whether or not a proxy slave is present
+            static auto last_attempt = std::chrono::steady_clock::now();
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_attempt > std::chrono::seconds(5))
+            {
+                last_attempt = now;
+                if (!begin_connect())
                 {
-                    last_attempt = now;
-                    if (!begin_connect())
-                    {
-                        ESP_LOGI(TAG, "Failed to start heatpump connection proceedure...");
-                    }
-                }    
+                    ESP_LOGI(TAG, "Failed to start heatpump connection proceedure...");
+                }
+            }
+            if (proxy_available())
+            {
+                // While the slave owns status polling our queue and the
+                // service code scheduler must keep running; both self-gate
+                // on the shadow connection (serial cache activity).
+                dispatch_next_cmd();
+                dispatch_next_status_cmd();
             }
         }
         else if (is_connected())
         {
             dispatch_next_cmd();
-            if (!dispatch_next_status_cmd())
-            {
-                ESP_LOGI(TAG, "Failed to begin heatpump status update!");
-            }
+            dispatch_next_status_cmd();
         }
     }
 

@@ -183,6 +183,7 @@ namespace ecodan
             cmd[10] = value;
         }
 
+        ESP_LOGD(TAG, "controller SET flag=0x%02X on=%d queued", static_cast<uint8_t>(flag), (int)on);
         //ESP_LOGW(TAG, cmd.debug_dump_packet().c_str());
         schedule_cmd(cmd);
     }
@@ -199,9 +200,33 @@ namespace ecodan
         schedule_cmd(cmd);
     }
 
+    void EcodanHeatpump::set_capacity_limit(uint8_t percent)
+    {
+        // Index: 0 = 100 %, 1..9 = 10..90 %, 10 = 0 %; only flag2 bit 0x04 is set, so no other controller flag moves.
+        uint8_t index;
+        if (percent >= 100) {
+            index = 0;
+        } else if (percent == 0) {
+            index = 10;
+        } else {
+            index = percent / 10;
+            if (index < 1) index = 1;
+            if (index > 9) index = 9;
+        }
+        capacity_limit_percent_ = index == 0 ? 100 : (index >= 10 ? 0 : index * 10);
+
+        Message cmd{MsgType::SET_CMD, SetType::CONTROLLER_SETTING};
+        cmd[1] = 0;
+        cmd[2] = static_cast<uint8_t>(CONTROLLER_FLAG2::CAPACITY_LIMIT);
+        cmd[13] = index;
+
+        ESP_LOGD(TAG, "capacity limit SET %u %% (index %u) queued", capacity_limit_percent_, (unsigned) index);
+        schedule_cmd(cmd);
+    }
+
     bool EcodanHeatpump::schedule_cmd(Message& cmd)
     {   
-        cmdQueue.emplace(QueuedCommand{std::move(cmd), 0, 0});
+        cmdQueue.push_back(QueuedCommand{std::move(cmd), 0, 0});
         return dispatch_next_cmd();
     }
 
@@ -236,11 +261,54 @@ namespace ecodan
         Message{MsgType::GET_CMD, GetType::ENERGY_DELIVERY}
     };
 
+    // Our status list plus every remaining payload type a Procon adapter asks for.
+    #define MAX_PROXY_STATUS_CMD_SIZE 35
+    Message proxyStatusCmdQueue[MAX_PROXY_STATUS_CMD_SIZE] = {
+        Message{MsgType::GET_CMD, GetType::DATETIME_FIRMWARE},
+        Message{MsgType::GET_CMD, GetType::DEFROST_STATE},
+        Message{MsgType::GET_CMD, GetType::ERROR_STATE},
+        Message{MsgType::GET_CMD, GetType::COMPRESSOR_FREQUENCY},
+        Message{MsgType::GET_CMD, GetType::DHW_STATE},
+        Message{MsgType::GET_CMD, GetType::HEATING_POWER},
+        Message{MsgType::GET_CMD, GetType::TEMPERATURE_CONFIG},
+        Message{MsgType::GET_CMD, GetType::SH_TEMPERATURE_STATE},
+        Message{MsgType::GET_CMD, GetType::TEMPERATURE_STATE_A},
+        Message{MsgType::GET_CMD, GetType::TEMPERATURE_STATE_B},
+        Message{MsgType::GET_CMD, GetType::TEMPERATURE_STATE_C},
+        Message{MsgType::GET_CMD, GetType::TEMPERATURE_STATE_D},
+        Message{MsgType::GET_CMD, GetType::EXTERNAL_STATE},
+        Message{MsgType::GET_CMD, GetType::ACTIVE_TIME},
+        Message{MsgType::GET_CMD, GetType::PUMP_STATUS_A},
+        Message{MsgType::GET_CMD, GetType::PUMP_STATUS_B},
+        Message{MsgType::GET_CMD, GetType::FLOW_RATE},
+        Message{MsgType::GET_CMD, GetType::MODE_FLAGS_A},
+        Message{MsgType::GET_CMD, GetType::MODE_FLAGS_B},
+        Message{MsgType::GET_CMD, GetType::ENERGY_USAGE},
+        Message{MsgType::GET_CMD, GetType::ENERGY_DELIVERY},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x06},
+        Message{MsgType::GET_CMD, GetType::DIP_SWITCHES},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x17},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x18},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x19},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1A},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1B},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1C},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1D},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1E},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x1F},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x20},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x27},
+        Message{MsgType::GET_CMD, GetType::UNKNOWN_0x29}
+    };
+
     struct ServiceCodeRuntime {
         Status::REQUEST_CODE Request;
         bool IsOutdoorExtendedThermistor{false};
         uint32_t SecondsBetweenCalls{0};
         std::chrono::time_point<std::chrono::steady_clock> LastAttempt{};
+        // When the unit last ignored this code: asking again sooner only burns
+        // seconds the attached adapter is waiting for.
+        std::chrono::time_point<std::chrono::steady_clock> LastSilence{};
     };
 
     #define MAX_SERVICE_CODE_CMD_SIZE 6
@@ -258,8 +326,11 @@ namespace ecodan
 
     bool EcodanHeatpump::dispatch_next_status_cmd()
     {
-        if (proxy_available() || !handle_active_request_codes())
-            return true;
+        if (!handle_active_request_codes())
+            return false;
+
+        // The service code rotation below runs in proxy mode too and feeds
+        // activeRequestCode, dispatched via handle_active_request_codes() above.
         
         auto static cmdIndex = 0;
         auto static serviceCodeCmdIndex = 0;
@@ -267,8 +338,14 @@ namespace ecodan
 
         loopIndex = (loopIndex + 1) % MAX_STATUS_CMD_SIZE;
 
+        // An attached adapter outranks a service code: dispatch_next_cmd() holds
+        // its requests for the whole exchange, and a code the unit ignores costs
+        // the adapter its command timeout.
+        if (proxy_available() && !cmdQueue.empty())
+            return true;
+
         // only execute when we have sensors and a ftc version is known, since ftc7 gets a lot for free
-        if (hasRequestCodeSensors && requestCodesEnabled && this->is_connected() && initialCmdCompleted() && loopIndex == 0) {
+        if (hasRequestCodeSensors && requestCodesEnabled && this->shadow_connected() && loopIndex == 0) {
             int counter = 0;
             while (counter <= MAX_SERVICE_CODE_CMD_SIZE && activeRequestCode == Status::REQUEST_CODE::NONE) {
                 counter++;
@@ -277,6 +354,10 @@ namespace ecodan
 
                 // check if svc code should be executed
                 if (status.ReportsExtendedOutdoorUnitThermistors && request.IsOutdoorExtendedThermistor)
+                    continue;
+
+                // A minute of quiet before asking a code the unit ignored.
+                if (std::chrono::steady_clock::now() - request.LastSilence < std::chrono::seconds(60))
                     continue;
 
                 if (request.SecondsBetweenCalls > 0) {
@@ -292,9 +373,23 @@ namespace ecodan
             //ESP_LOGE(TAG, "Active svc: %d", static_cast<int16_t>(activeRequestCode));
             return true;
         }
+        // With the adapter attached this poll is what keeps the cache fresh: one
+        // entry per interval, and never on top of traffic that owns the bus.
+        const bool proxy_mode = proxy_available();
+        if (proxy_mode)
+        {
+            if (activeRequestCode != Status::REQUEST_CODE::NONE || request_in_flight() ||
+                millis() - last_proxy_status_poll_ms_ < PROXY_POLL_INTERVAL_MS)
+                return true;
 
-        cmdIndex = (cmdIndex + 1) % (!initialCmdCompleted() ? MAX_INITIAL_CMD_SIZE : MAX_STATUS_CMD_SIZE);
-        auto& cmd = !initialCmdCompleted() ? initialCmdQueue[cmdIndex] : statusCmdQueue[cmdIndex];
+            last_proxy_status_poll_ms_ = millis();
+        }
+
+        const bool initial = !initialCmdCompleted();
+        cmdIndex = (cmdIndex + 1) % (proxy_mode ? MAX_PROXY_STATUS_CMD_SIZE
+                                                : (initial ? MAX_INITIAL_CMD_SIZE : MAX_STATUS_CMD_SIZE));
+        auto& cmd = proxy_mode ? proxyStatusCmdQueue[cmdIndex]
+                               : (initial ? initialCmdQueue[cmdIndex] : statusCmdQueue[cmdIndex]);
         if (!serial_tx(cmd))
         {
             ESP_LOGI(TAG, "Unable to dispatch status update request, flushing queued requests...");
@@ -311,13 +406,18 @@ namespace ecodan
         const unsigned long REQUEST_RETRY_INTERVAL = 1*1000; 
         static unsigned long last_svc_request_time = 0;
 
-        if (this->is_connected() && this->requestCodesEnabled && activeRequestCode != Status::REQUEST_CODE::NONE) {
+        if (this->shadow_connected() && this->requestCodesEnabled && activeRequestCode != Status::REQUEST_CODE::NONE) {
             unsigned long current_time = millis();
             if (current_time - last_svc_request_time >= REQUEST_RETRY_INTERVAL) {
                 
-                // Abort if we have exceeded the maximum number of retries
-                if (activeRequestCodeRetries >= 10) {
-                    ESP_LOGW(TAG, "Service request code %d aborted after 10 retries without valid data.", static_cast<int16_t>(activeRequestCode));
+                // Abort if we have exceeded the maximum number of retries. Every
+                // attempt holds a waiting adapter request for a second, so a
+                // waiting frame cuts the budget to two.
+                if (activeRequestCodeRetries >= (cmdQueue.empty() ? 10 : 2)) {
+                    ESP_LOGW(TAG, "Service request code %d aborted after %d retries without valid data.", static_cast<int16_t>(activeRequestCode));
+                    for (auto& silent : serviceCodeCmdQueue)
+                        if (silent.Request == activeRequestCode)
+                            silent.LastSilence = std::chrono::steady_clock::now();
                     activeRequestCode = Status::REQUEST_CODE::NONE;
                     activeRequestCodeRetries = 0;
                     return true; // Unblock normal polling loop
@@ -346,24 +446,34 @@ namespace ecodan
         {
             return true;
         }
-        
+
+        // A SET keeps its distance from a service-code exchange: its SET_RES is
+        // attributed by ordering. Slave frames wait too, GETs included: the FTC
+        // drops its outdoor unit fetch when another request comes between the
+        // asks. Held frames stay queued, unsent, without spending retries.
+        if (requestCodesEnabled && activeRequestCode != Status::REQUEST_CODE::NONE &&
+            (cmdQueue.front().message.type() == MsgType::SET_CMD || cmdQueue.front().from_slave))
+        {
+            return true;
+        }
+
         QueuedCommand& pending_cmd = cmdQueue.front();
         const unsigned long CMD_TIMEOUT_MS = 1000;
-        const uint8_t MAX_RETRIES = 30;
         if (pending_cmd.last_sent_time != 0 && (millis() - pending_cmd.last_sent_time < CMD_TIMEOUT_MS)) {
             return true;
         }
-        if (pending_cmd.retries >= MAX_RETRIES) {
-            ESP_LOGE(TAG, "Command failed after %d retries. Discarding.", MAX_RETRIES);
-            cmdQueue.pop();
+        if (pending_cmd.retries >= pending_cmd.max_retries) {
+            ESP_LOGE(TAG, "Command failed after %d retries. Discarding.", pending_cmd.max_retries);
+            cmdQueue.pop_front();
             return true;
         }
 
         if (pending_cmd.last_sent_time != 0) {
-            ESP_LOGW(TAG, "Command timed out. Retrying (attempt %d/%d)...[%d]", pending_cmd.retries + 1, MAX_RETRIES, cmdQueue.size());
+            ESP_LOGW(TAG, "Command timed out. Retrying (attempt %d/%d)...[%d]", pending_cmd.retries + 1, pending_cmd.max_retries, cmdQueue.size());
         }
 
-        if (!serial_tx(pending_cmd.message)) {
+
+        if (!serial_tx(pending_cmd.message, pending_cmd.from_slave)) {
             ESP_LOGE(TAG, "Failed to send command to serial.");
             reset_connection();
             return false;
@@ -377,12 +487,10 @@ namespace ecodan
 
     bool EcodanHeatpump::begin_connect()
     {
-        if (proxy_available())
-            return true;
-
         Message cmd{MsgType::CONNECT_CMD};
         uint8_t payload[2] = {0xCA, 0x01};
         cmd.write_payload(payload, sizeof(payload));
+        last_session_cmd_connect_.store(true);
 
         ESP_LOGI(TAG, "Attempt to tx CONNECT_CMD!");
         if (!serial_tx(cmd))
@@ -404,6 +512,7 @@ namespace ecodan
         cmd.write_payload(payload, sizeof(payload));
 
         ESP_LOGI(TAG, "Attempt to tx DISCONNECT_CMD!");
+        last_session_cmd_connect_.store(false);
         if (!serial_tx(cmd))
         {
             ESP_LOGI(TAG, "Failed to tx DISCONNECT_CMD!");

@@ -32,27 +32,54 @@ Short cycling occurs when the heat pump turns on and off frequently (e.g., runni
     * If a short cycle is unavoidable, it enforces a **"Lockout"** period where the pump is held off for a set time (e.g., 30 mins) to protect the compressor.
 * If your unit is oversized then consider heating in blocks of couple of hours. Turn off heating at night to let the floor cool down.
 
-## 3. Why is some data not available in Proxy Mode?
-
-In **Proxy Mode**, the ESP32 acts as a "Man-in-the-Middle" or passive listener between the Heat Pump and another controller (like the official MelCloud Wi-Fi adapter).
-
-* **Passive Observer:** The ESP will not ask (poll) the heat pump for data because doing so would collide with the signals from the main controller (MelCloud). It will only "listen" to the conversation that is already happening.
-* **Missing Packets:** If the MelCloud adapter doesn't ask for a specific piece of data (e.g., "Outdoor Unit Thermistors" or "Energy Consumption"), the heat pump never sends it, and therefore the ESP never sees it.
-
-## 4. Why are some sensors unavailable on my unit?
+## 3. Why are some sensors unavailable on my unit?
 
 Outdoor unit sensors are not always available by default. Retrieving them requires service calls which take a long time (~5s) and block other communications. Therefore, I only query a limited set of sensors: `COMPRESSOR_STARTS`, `TH4_DISCHARGE_TEMP`, `TH3_LIQUID_PIPE1_TEMP`, `DISCHARGE_SUPERHEAT`, and `FAN_SPEED`.
 
 Newer FTC7+ systems can also report `TH6_2_PHASE_PIPE_TEMP`, `TH32_SUCTION_PIPE_TEMP`, `TH8_HEAT_SINK_TEMP`, and `SUB_COOL` without requiring service calls. These will be automatically exposed if available.
 
-## 5. How can I monitor logs?
+## 4. How can I monitor logs?
 
 Download/save the [logviewer.html](https://raw.githubusercontent.com/gekkekoe/esphome-ecodan-hp/refs/heads/main/docs/logviewer.html) to your computer locally. Open `logviewer.html` with a browser and connect to the ESP ip. It should stream logging and you will be able to save it to a file.
 
 Asgard users can navigate to `http://esp_ip/dashboard` and click on the Logs tab.
 
-## 6. Why is the force DHW switch not working?
+## 5. Why is the force DHW switch not working?
 
 DHW is prohibited by one of the following:
 * Hour schedules in MRC/Melcloud
 * Server Control is active and DHW prohibited is enabled
+
+## 6. Help, my compilation fails!
+
+Use the pre-built releases. Compiling yourself means you're on the bleeding edge—if it bleeds, you stop the bleeding. I only test and support the pre-built binaries, so toolchain and build errors are yours to debug.
+
+If you can reproduce the issue on a pre-built release, open a discussion and attach the logs.
+
+## 7. I have a question about my installation
+
+My support covers the software, not your heat pump setup itself. Questions about wiring (except Asgard), refrigerant, or general heat pump behavior are best answered by your service manual, your installer, or community forums (and chatbots can help with quick lookups).
+
+Suspect a bug or unexpected behavior caused by this firmware? Open a discussion with your logs attached (see #4), and I'll be happy to investigate.
+
+## 8. I see scary log messages!
+
+Logs are written for me as the developer. You are welcome to read and monitor them, but I don't provide line-by-line explanations of what every log message means.
+
+## 9. Buffer Tanks: Why does the flow temperature rise automatically (AA/Odin), and how do I balance primary vs. secondary?
+
+Short cycling happens when the heat pump delivers more thermal power (kW) into the buffer than the secondary distribution side (underfloor heating, radiators, fan coils) can absorb. Every heatpump as a minimal output kW given a flow temp and ambient temp. Larger units generally have a higher minimal output.
+
+* **What happens when secondary absorption is too low:** The buffer fills up with warm water faster than the heating circuits remove it. Return/buffer temperatures rise quickly, causing the heat pump to hit its target early, stop, and restart shortly after—increasing compressor wear, hurting COP, and wasting energy.
+* **Why Asgard raises the flow temperature:** Asgard includes a guard that steps up the target flow temperature when it detects the buffer filling up without enough heat extraction, continuing up to your configured maximum flow temperature or until the buffer is saturated. A longer run at a  higher flow temperature is much healthier for the compressor and overall performance than continuous short cycling.
+* **The real solution—balance primary and secondary:** Treat the flow temperature increase as a safeguard, not a permanent fix. Balance the system so that primary heat output is less than or equal to secondary heat absorption:
+  * `Primary output (kW) <= Secondary absorption (kW)`
+  * Reference thermal power relation: `Power (kW) = flow rate / 60 * (feed temp - return temp) * 4.18` (with flow rate in L/min and temperatures in °C).
+
+**How to balance:**
+* **Increase secondary heat absorption:**
+  * Increase secondary pump speed so more heat is drawn out of the buffer.
+  * Open more (or all) heating zones/circuits so flow is not choked by closed zone valves or room thermostats.
+* **Reduce primary heat output:**
+  * Tune primary flow rate (via pumpspeed) and $\Delta T$ (via flow temp)
+  * Always keep the minimal output kW of your unit in mind when tuning, don't go below it

@@ -41,6 +41,15 @@ asgard_dashboard:
   num_legionella_dhw_setpoint_id:    legionella_dhw_setpoint
   legionella_saved_dhw_setpoint_id:  legionella_saved_dhw_setpoint
 
+  # Oil return boost
+  sw_oil_return_enabled_id:          oil_return_enabled
+  num_oil_return_low_freq_id:        oil_return_low_freq
+  num_oil_return_low_hours_id:       oil_return_low_hours
+  num_oil_return_duration_min_id:    oil_return_duration_min
+  num_oil_return_flow_delta_k_id:    oil_return_flow_delta_k
+  bin_oil_return_active_id:          status_oil_return_active
+  sensor_oil_return_low_speed_hours_id: oil_return_low_speed_hours
+
   # Heating Performance
   heating_consumed_id:               heating_consumed
   heating_produced_id:               heating_delivered
@@ -98,20 +107,6 @@ asgard_dashboard:
   sw_sc_prohibit_dhw_id:             heatpump_switch_server_control_prohibit_dhw
   sw_sc_prohibit_z1_heating_id:      heatpump_switch_server_control_prohibit_z1_heating
   sw_sc_prohibit_z1_cooling_id:      heatpump_switch_server_control_prohibit_z1_cooling
-  num_raw_heat_produced_id:          num_raw_heat_produced
-  num_raw_elec_consumed_id:          num_raw_elec_consumed
-  num_raw_runtime_hours_id:          num_raw_runtime_hours
-  num_raw_avg_outside_temp_id:       num_raw_avg_outside_temp
-  num_raw_avg_room_temp_id:          num_raw_avg_room_temp
-  num_raw_delta_room_temp_id:        num_raw_delta_room_temp
-  num_raw_hl_tm_product_id:          num_raw_hl_tm_product
-  num_raw_solar_factor_id: num_raw_solar_factor
-
-  num_raw_cool_produced_id:          num_raw_cool_produced
-  num_raw_cool_elec_consumed_id:     num_raw_cool_elec_consumed
-  num_raw_cool_runtime_hours_id:     num_raw_cool_runtime_hours
-  num_raw_cool_avg_outside_temp_id:  num_raw_cool_avg_outside_temp
-  num_raw_cool_avg_room_temp_id:     num_raw_cool_avg_room_temp
 
   solver_kwh_meter_feedback_source_id: solver_kwh_meter_feedback_source
   solver_kwh_meter_feedback_id: solver_kwh_meter_feedback
@@ -132,6 +127,7 @@ asgard_dashboard:
   sw_power_mode_id: heatpump_switch_power_mode
   # service codes & holiday
   sw_service_codes_enabled_id: heatpump_switch_service_codes_enabled
+  sw_uart_debug_enabled_id: uart_debug_switch
   sw_holiday_mode_id:          heatpump_switch_holiday
 
   # short cycle prevention
@@ -175,3 +171,8 @@ asgard_dashboard:
   ow_role_z2_feed_id:                ow_temp_z2_feed
   ow_role_z2_return_id:              ow_temp_z2_return
   sw_ow_enable_id:                   ow_enable
+
+  # ── Virtual thermostat wiring test (/vt-test) ──
+  sw_relay_z1_id:                    asgard_relay_z1
+  sw_odin_override_z1_id:            sw_odin_override_z1
+  num_vt_input_z1_id:                asgard_vt_input_z1

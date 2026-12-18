@@ -1,7 +1,6 @@
 #include "optimizer.h"
 #include <algorithm>
 
-using std::isnan;
 
 namespace esphome
 {
@@ -24,9 +23,9 @@ namespace esphome
             }
 
             float live_setpoint = this->get_flow_setpoint(zone);
-            float actual_flow = this->get_feed_temp(zone);
+            float step_feed = this->step_limit_feed(zone);
 
-            if (isnan(live_setpoint) || isnan(actual_flow))
+            if (std::isnan(live_setpoint) || std::isnan(step_feed))
             {
                 // Leave any active boost in place — the boosted setpoint is still applied.
                 ESP_LOGW(OPTIMIZER_CYCLE_TAG, "Requested or Actual feed temperature unavailable. Exiting.");
@@ -38,23 +37,34 @@ namespace esphome
                 base_setpoint = NAN;
 
             // if step limited did nothing, then boosting is not needed anymore if it was applied
-            float step_limited = this->enforce_step_limit(status, actual_flow, live_setpoint, is_cooling);
+            float step_limited = this->enforce_step_limit(status, zone, live_setpoint, is_cooling);
             bool boosting = (step_limited != live_setpoint);
 
             if (boosting)
             {
                 // Remember the original target once, on the first boost of a run.
-                if (isnan(base_setpoint))
+                if (std::isnan(base_setpoint))
                     base_setpoint = live_setpoint;
                 ESP_LOGD(OPTIMIZER_CYCLE_TAG, "Z%d (%s): step-limit flow %.1f°C -> %.1f°C (actual feed %.1f°C)",
-                    static_cast<uint8_t>(zone), is_cooling ? "cooling" : "heating", live_setpoint, step_limited, actual_flow);
+                    static_cast<uint8_t>(zone), is_cooling ? "cooling" : "heating", live_setpoint, step_limited, step_feed);
             }
-            else if (!isnan(base_setpoint))
+            else if (!std::isnan(base_setpoint))
             {
-                // Back within 1.0°C of the feed: nothing left to raise. The value already applied
-                // stays for the rest of the run; on_compressor_stop() puts the original back.
-                ESP_LOGD(OPTIMIZER_CYCLE_TAG, "Z%d (%s): boost no longer needed (feed %.1f°C), holding until the run ends (original %.1f°C)",
-                    static_cast<uint8_t>(zone), is_cooling ? "cooling" : "heating", actual_flow, base_setpoint);
+                if (this->other_zone_carries_run_(status, zone, is_cooling))
+                {
+                    // The other zone is taking the heat: hand the original setpoint back now.
+                    ESP_LOGD(OPTIMIZER_CYCLE_TAG, "Z%d (%s): boost released, Z%d carries the run (actual feed %.1f°C)",
+                        static_cast<uint8_t>(zone), is_cooling ? "cooling" : "heating",
+                        zone == OptimizerZone::ZONE_1 ? 2 : 1, step_feed);
+                    this->clear_predictive_boost_(zone, true);
+                    return;
+                }
+                else
+                {
+                    // Back within 1.0°C of the feed: the applied value stays until on_compressor_stop() puts the original back.
+                    ESP_LOGD(OPTIMIZER_CYCLE_TAG, "Z%d (%s): boost no longer needed (actual feed %.1f°C), holding until the run ends (original %.1f°C)",
+                        static_cast<uint8_t>(zone), is_cooling ? "cooling" : "heating", step_feed, base_setpoint);
+                }
             }
 
             // Inside a post-DHW window the flow limits are not enforced
@@ -70,7 +80,7 @@ namespace esphome
         {
             float &base_setpoint = (zone == OptimizerZone::ZONE_2) ? this->predictive_boost_base_z2_setpoint_ : this->predictive_boost_base_z1_setpoint_;
 
-            if (restore && !isnan(base_setpoint))
+            if (restore && !std::isnan(base_setpoint))
             {
                 ESP_LOGD(OPTIMIZER_CYCLE_TAG, "Z%d: predictive released, restoring flow setpoint %.1f°C",
                     static_cast<uint8_t>(zone), base_setpoint);
@@ -99,27 +109,32 @@ namespace esphome
                 return;
             }
 
-            if (!this->predictive_cycle_enabled() && !this->aa_enabled())
+            if (!this->predictive_cycle_enabled())
             {
-                // Feature turned off — undo any boost we still have applied.
+                // Switched off — undo any boost still applied; auto-adaptive is no opt-in.
                 this->clear_predictive_boost_(OptimizerZone::ZONE_1, true);
                 this->clear_predictive_boost_(OptimizerZone::ZONE_2, true);
                 this->update_boost_sensor();
                 return;
             }
 
-            if (status.is_heating_active(esphome::ecodan::Zone::ZONE_1))
+            // A zone in flow control is guarded when the pump works for it or for the other one; both idle is left alone.
+            if (status.is_auto_adaptive_heating(esphome::ecodan::Zone::ZONE_1) &&
+                this->zone_or_other_in_play_(status, OptimizerZone::ZONE_1, false))
                 this->predictive_short_cycle_check_for_zone_(status, OptimizerZone::ZONE_1, false);
-            else if (status.is_cooling_active(esphome::ecodan::Zone::ZONE_1))
+            else if (status.is_auto_adaptive_cooling(esphome::ecodan::Zone::ZONE_1) &&
+                     this->zone_or_other_in_play_(status, OptimizerZone::ZONE_1, true))
                 this->predictive_short_cycle_check_for_zone_(status, OptimizerZone::ZONE_1, true);
             else
-                this->clear_predictive_boost_(OptimizerZone::ZONE_1, true); // zone idle → restore + release
+                this->clear_predictive_boost_(OptimizerZone::ZONE_1, true); // nothing running for it → restore + release
 
             if (status.has_2zones())
             {
-                if (status.is_heating_active(esphome::ecodan::Zone::ZONE_2))
+                if (status.is_auto_adaptive_heating(esphome::ecodan::Zone::ZONE_2) &&
+                    this->zone_or_other_in_play_(status, OptimizerZone::ZONE_2, false))
                     this->predictive_short_cycle_check_for_zone_(status, OptimizerZone::ZONE_2, false);
-                else if (status.is_cooling_active(esphome::ecodan::Zone::ZONE_2))
+                else if (status.is_auto_adaptive_cooling(esphome::ecodan::Zone::ZONE_2) &&
+                         this->zone_or_other_in_play_(status, OptimizerZone::ZONE_2, true))
                     this->predictive_short_cycle_check_for_zone_(status, OptimizerZone::ZONE_2, true);
                 else
                     this->clear_predictive_boost_(OptimizerZone::ZONE_2, true);
@@ -135,7 +150,7 @@ namespace esphome
         bool Optimizer::get_predictive_boost_state()
         {
             // A boost is active whenever a pre-boost base setpoint is being held for a zone.
-            return !isnan(this->predictive_boost_base_z1_setpoint_) || !isnan(this->predictive_boost_base_z2_setpoint_);
+            return !std::isnan(this->predictive_boost_base_z1_setpoint_) || !std::isnan(this->predictive_boost_base_z2_setpoint_);
         }
 
         void Optimizer::update_boost_sensor()
@@ -148,12 +163,12 @@ namespace esphome
         {
             if (this->active_lockout_strategy_ == 1)
             {
-                if (!isnan(this->flow_lockout_old_z1_setpoint_)) {
+                if (!std::isnan(this->flow_lockout_old_z1_setpoint_)) {
                     ESP_LOGI(OPTIMIZER_CYCLE_TAG, "Restoring Z1 flow setpoint after Flow Control Lockout: %.1f°C", this->flow_lockout_old_z1_setpoint_);
                     this->set_flow_temp(this->flow_lockout_old_z1_setpoint_, OptimizerZone::ZONE_1);
                     this->flow_lockout_old_z1_setpoint_ = NAN;
                 }
-                if (!isnan(this->flow_lockout_old_z2_setpoint_)) {
+                if (!std::isnan(this->flow_lockout_old_z2_setpoint_)) {
                     ESP_LOGI(OPTIMIZER_CYCLE_TAG, "Restoring Z2 flow setpoint after Flow Control Lockout: %.1f°C", this->flow_lockout_old_z2_setpoint_);
                     this->set_flow_temp(this->flow_lockout_old_z2_setpoint_, OptimizerZone::ZONE_2);
                     this->flow_lockout_old_z2_setpoint_ = NAN;
@@ -201,7 +216,7 @@ namespace esphome
             if (!cooling && !heating)
                 return;
 
-            if (isnan(actual_flow_temp))
+            if (std::isnan(actual_flow_temp))
             {
                 if (initial)
                     ESP_LOGW(OPTIMIZER_CYCLE_TAG, "Flow Control Lockout: Z%d actual feed temp unavailable. Skipping.", static_cast<uint8_t>(zone));
@@ -209,7 +224,7 @@ namespace esphome
             }
 
             // Chasing but this zone was never forced (idle at lockout start) — nothing to do.
-            if (!initial && isnan(mapped_old_setpoint_))
+            if (!initial && std::isnan(mapped_old_setpoint_))
                 return;
 
             const float FLOW_LOCKOUT_OFFSET = 5.0f;

@@ -84,6 +84,22 @@ namespace esphome
       float last_error_                = 0.0f;
       float current_stagnation_boost_  = 1.0f;
 
+      float oil_low_speed_hours_         = 0.0f;
+      uint32_t oil_last_sample_ms_       = 0;
+      uint32_t oil_last_low_speed_ms_    = 0;  // last sample seen running below threshold
+      uint32_t oil_boost_until_ms_       = 0;
+      uint32_t oil_last_boost_start_ms_  = 0;
+      float oil_boost_floor_z1_          = NAN;
+      float oil_boost_floor_z2_          = NAN;
+
+      bool oil_boost_active_() const {
+        return oil_boost_until_ms_ != 0 && (int32_t) (oil_boost_until_ms_ - millis()) > 0;
+      }
+      float oil_boost_floor_(OptimizerZone zone) const {
+        if (!oil_boost_active_()) return NAN;
+        return (zone == OptimizerZone::ZONE_2) ? oil_boost_floor_z2_ : oil_boost_floor_z1_;
+      }
+
 
       bool adaptive_loop_running_ {false};
 
@@ -133,7 +149,11 @@ namespace esphome
       bool  is_post_dhw_window(const ecodan::Status &status);
       bool  is_compressor_active(const ecodan::Status &status);
       float clamp_flow_temp(float flow, float min_temp, float max_temp);
-      float enforce_step_limit(const ecodan::Status &status, float actual_flow, float calculated_flow, bool is_cooling_mode);
+      float enforce_step_limit(const ecodan::Status &status, OptimizerZone zone, float calculated_flow, bool is_cooling_mode);
+      float post_dhw_settle_(const ecodan::Status &status, OptimizerZone zone, float target);
+      bool  other_zone_carries_run_(const ecodan::Status &status, OptimizerZone zone, bool is_cooling_mode);
+      bool  zone_in_play_(const ecodan::Status &status, OptimizerZone zone, bool is_cooling_mode);
+      bool  zone_or_other_in_play_(const ecodan::Status &status, OptimizerZone zone, bool is_cooling_mode);
       float resolve_room_temp_(OptimizerZone zone, int *answered);
       bool  vt_is_off_(OptimizerZone zone);
       bool  odin_room_gate_(OptimizerZone zone, float *value, float *age, float *max_age);
@@ -147,6 +167,7 @@ namespace esphome
       // Main loops
       void run_auto_adaptive_loop();
       void predictive_short_cycle_check();
+      void oil_return_check();
 
       // Compressor / defrost events
       void on_compressor_stop();
@@ -169,12 +190,14 @@ namespace esphome
       float room_temp_from_odin(OptimizerZone zone);
       float get_room_target_temp(OptimizerZone zone);
       float get_feed_temp(OptimizerZone zone);
+      float get_feed_temp_bus(OptimizerZone zone);
+      float step_limit_feed(OptimizerZone zone);
       float get_return_temp(OptimizerZone zone);
       float get_flow_setpoint(OptimizerZone zone);
       FlowLimits get_flow_limits(OptimizerZone zone);
       FlowLimits get_cool_flow_limits(OptimizerZone zone);
 
-      float apply_flow_limits(OptimizerZone zone, float calculated, float target_delta_t, float guard_return_temp);
+      float apply_flow_limits(OptimizerZone zone, float calculated);
       float limit_external_flow(OptimizerZone zone, float requested);
 
       // Solver / ODIN

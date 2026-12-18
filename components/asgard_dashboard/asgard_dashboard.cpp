@@ -1,6 +1,7 @@
 #include "asgard_dashboard.h"
 #include "dashboard_html.h"
 #include "setup_html.h"
+#include "vt_test_html.h"
 #include "dashboard_js.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
@@ -72,6 +73,7 @@ void EcodanDashboard::setup() {
   if (this->lfs_mounted_) {
     // ── LFS task (history persistence) ────────────────────────────────────
     this->lfs_trigger_ = xSemaphoreCreateBinary();
+    this->minute_import_done_ = xSemaphoreCreateBinary();
     xTaskCreatePinnedToCore(
       EcodanDashboard::lfs_task_,
       "lfs_hist",
@@ -101,6 +103,28 @@ void EcodanDashboard::loop() {
     last_snapshot_time_ = now;
     update_snapshot_();
   }
+  // The FTC keeps a limit until it reboots, so an active one is refreshed like a keep-alive.
+  if (this->ecodan_ != nullptr && this->ecodan_->get_capacity_limit() < 100 &&
+      now - last_capacity_send_ >= 60000) {
+    last_capacity_send_ = now;
+    this->ecodan_->set_capacity_limit(this->ecodan_->get_capacity_limit());
+  }
+
+  // A hand-closed contact from /vt-test is a continuous heat demand: release it
+  // on timeout, and immediately when the thermostat takes the zone back.
+  for (int z = 0; z < 2; z++) {
+    if (!vt_forced_[z]) continue;
+    climate::Climate *c = (z == 0) ? virtual_climate_z1_ : virtual_climate_z2_;
+    switch_::Switch *relay = (z == 0) ? sw_relay_z1_ : sw_relay_z2_;
+    const bool takeover = (c != nullptr && c->mode != climate::CLIMATE_MODE_OFF);
+    if (takeover || (int32_t) (vt_force_until_ms_[z] - now) <= 0) {
+      if (relay != nullptr) relay->turn_off();
+      vt_forced_[z] = false;
+      vt_force_until_ms_[z] = 0;
+      ESP_LOGW(TAG, "vt_test: zone %d contact released automatically (%s)", z + 1,
+               takeover ? "thermostat took over" : "timeout");
+    }
+  }
 
 
   std::vector<DashboardAction> todo;
@@ -128,26 +152,35 @@ void EcodanDashboard::loop() {
 bool EcodanDashboard::canHandle(AsyncWebServerRequest *request) const {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
+  // Query strings must not affect routing: /vt-test?nocheck is still /vt-test.
+  char *url_q_ = strchr(url_buf, '?');
+  if (url_q_ != nullptr) *url_q_ = '\0';
   return (url == "/dashboard" || url == "/dashboard/" ||
           url == "/setup" ||
+          url == "/vt-test" ||
           url == "/dashboard/setup" ||
           url == "/dashboard/state" || url == "/dashboard/set" ||
-          url == "/dashboard/history" || url == "/dashboard/odin" ||
-          url == "/dashboard/export/hourly" || url == "/dashboard/export/physics" ||
+          url == "/dashboard/history" || url == "/dashboard/daily" ||
+          url == "/dashboard/odin" ||
+          url == "/dashboard/export/minutes" || url == "/dashboard/import/minutes" ||
           url == "/js/chart.js" || url == "/js/hammer.js" || url == "/js/zoom.js");
 }
 
 void EcodanDashboard::handleRequest(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
+  char *url_q_ = strchr(url_buf, '?');
+  if (url_q_ != nullptr) *url_q_ = '\0';
   
   if      (url == "/dashboard" || url == "/dashboard/") handle_root_(request);
   else if (url == "/setup" || url == "/dashboard/setup")   handle_setup_(request);
+  else if (url == "/vt-test" || url == "/vt-test/")            handle_vt_test_(request);
   else if (url == "/dashboard/state")                   handle_state_(request);
   else if (url == "/dashboard/set")                     handle_set_(request);
   else if (url == "/dashboard/history")                 handle_history_request_(request);
-  else if (url == "/dashboard/export/hourly")        handle_export_hourly_(request);
-  else if (url == "/dashboard/export/physics")       handle_export_physics_(request);
+  else if (url == "/dashboard/daily")                 handle_daily_request_(request);
+  else if (url == "/dashboard/export/minutes")        handle_export_minutes_(request);
+  else if (url == "/dashboard/import/minutes")        handle_import_minutes_(request);
   else if (url == "/js/chart.js" || url == "/js/hammer.js" || url == "/js/zoom.js") {
     handle_js_(request);
   }
@@ -199,6 +232,10 @@ void EcodanDashboard::handle_setup_(AsyncWebServerRequest *request) {
   send_chunked_(request, "text/html", SETUP_HTML_GZ, SETUP_HTML_GZ_LEN, "no-cache");
 }
 
+void EcodanDashboard::handle_vt_test_(AsyncWebServerRequest *request) {
+  send_chunked_(request, "text/html", VT_TEST_HTML_GZ, VT_TEST_HTML_GZ_LEN, "no-cache");
+}
+
 void EcodanDashboard::handle_js_(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   auto url = request->url_to(url_buf);
@@ -229,6 +266,13 @@ void EcodanDashboard::handle_js_(AsyncWebServerRequest *request) {
 
 void EcodanDashboard::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
                                   size_t total) {
+  // A restore body is the raw archive, streamed into LFS, not a settings payload.
+  char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  if (request->url_to(url_buf) == "/dashboard/import/minutes") {
+    this->feed_minute_import_(data, len, index);
+    return;
+  }
+
   if (index == 0) {
     this->post_body_.clear();
     this->post_body_oversized_ = total > 1024;
@@ -356,6 +400,17 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
       if (reboot_button_ != nullptr) reboot_button_->press();
       return;
   }
+  // Compressor capacity limit: 0 = stop, 10..100 in 10 % steps; any other value floors to a step.
+  if (key == "capacity_limit") {
+      if (ecodan_ == nullptr) return;
+      int pct = (int) fval;
+      if (pct <= 0) pct = 0;
+      else if (pct < 10) pct = 10;
+      else { if (pct > 100) pct = 100; pct = (pct / 10) * 10; }
+      ecodan_->set_capacity_limit((uint8_t) pct);
+      ESP_LOGI(TAG, "Compressor capacity limit set to %d %% from the dashboard", pct);
+      return;
+  }
 
   auto doSwitch = [&](switch_::Switch *sw) {
     if (!sw) { ESP_LOGW(TAG, "Switch not configured: key=%s", key.c_str()); return; }
@@ -368,9 +423,45 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "ow_enable")                     { doSwitch(sw_ow_enable_);     return; }
   if (key == "power_mode")                    { doSwitch(sw_power_mode_);    return; }
   if (key == "service_codes_enabled")           { doSwitch(sw_service_codes_enabled_); return; }
+  if (key == "uart_debug_enabled")              { doSwitch(sw_uart_debug_enabled_); return; }
   if (key == "holiday_mode")                    { doSwitch(sw_holiday_mode_);        return; }
   if (key == "legionella_enabled")                { doSwitch(sw_legionella_dhw_automation_); return; }
+  if (key == "oil_return_enabled")                { doSwitch(sw_oil_return_enabled_); return; }
   if (key == "predictive_short_cycle_control_enabled") { doSwitch(pred_sc_switch_);   return; }
+
+  // Virtual thermostat wiring test (/vt-test): drive the zone contact by hand.
+  // Refused while the zone thermostat is still calling for heat or the ODIN
+  // override owns the relay — same interlock as the Manual Relay switch in YAML.
+  if (key == "vt_test_relay_z1" || key == "vt_test_relay_z2") {
+    const int z = (key.back() == '2') ? 1 : 0;
+    switch_::Switch *relay = (z == 0) ? sw_relay_z1_ : sw_relay_z2_;
+    switch_::Switch *ovr = (z == 0) ? sw_odin_override_z1_ : sw_odin_override_z2_;
+    climate::Climate *c = (z == 0) ? virtual_climate_z1_ : virtual_climate_z2_;
+    if (relay == nullptr) {
+      ESP_LOGW(TAG, "vt_test: no relay configured for zone %d", z + 1);
+      return;
+    }
+    if (fval > 0.5f) {
+      if (c != nullptr && c->mode != climate::CLIMATE_MODE_OFF) {
+        ESP_LOGW(TAG, "vt_test: zone %d contact NOT closed - turn off the virtual thermostat first", z + 1);
+        return;
+      }
+      if (ovr != nullptr && ovr->state) {
+        ESP_LOGW(TAG, "vt_test: zone %d contact NOT closed - ODIN relay override is active", z + 1);
+        return;
+      }
+      relay->turn_on();
+      vt_forced_[z] = true;
+      vt_force_until_ms_[z] = millis() + VT_FORCE_MAX_MS;
+      ESP_LOGW(TAG, "vt_test: zone %d contact closed, auto-release in %d s", z + 1, (int) (VT_FORCE_MAX_MS / 1000));
+    } else {
+      relay->turn_off();
+      vt_forced_[z] = false;
+      vt_force_until_ms_[z] = 0;
+      ESP_LOGI(TAG, "vt_test: zone %d contact opened", z + 1);
+    }
+    return;
+  }
 
   // Server control
   if (key == "server_control_enabled")             { doSwitch(sw_server_control_);          return; }
@@ -400,6 +491,7 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "temp_sensor_source_z2") { doSelect(sel_temp_source_z2_); return; } 
   if (key == "lockout_duration")      { doSelect(lockout_duration_); return; }
   if (key == "lockout_strategy")      { doSelect(lockout_strategy_); return; }
+  if (key == "solver_kwh_meter_feedback_source") { doSelect(solver_kwh_meter_feedback_source_); return; }
   for (int i = 0; i < OW_ROLE_COUNT; i++) {
     if (key == OW_MAP_KEYS[i]) { doSelect(ow_sel_[i]); return; }
   }
@@ -420,11 +512,16 @@ void EcodanDashboard::dispatch_set_(const std::string &key, const std::string &s
   if (key == "minimum_cooling_flow_z2")      { doNumber(num_min_cooling_flow_z2_); return; }
   if (key == "temperature_feedback_z1")      { doNumber(num_temperature_feedback_z1_); return; }
   if (key == "temperature_feedback_z2")      { doNumber(num_temperature_feedback_z2_); return; }
+  if (key == "solver_kwh_meter_feedback")        { doNumber(solver_kwh_meter_feedback_); return; }
   if (key == "minimum_compressor_on_time")   { doNumber(minimum_compressor_on_time_); return; }
 
   if (key == "thermostat_hysteresis_z1")    { doNumber(num_hysteresis_z1_);    return; }
   if (key == "thermostat_hysteresis_z2")    { doNumber(num_hysteresis_z2_);    return; }
   if (key == "legionella_dhw_setpoint") { doNumber(num_legionella_dhw_setpoint_); return; }
+  if (key == "oil_return_low_freq")     { doNumber(num_oil_return_low_freq_);     return; }
+  if (key == "oil_return_low_hours")    { doNumber(num_oil_return_low_hours_);    return; }
+  if (key == "oil_return_duration_min") { doNumber(num_oil_return_duration_min_); return; }
+  if (key == "oil_return_flow_delta_k") { doNumber(num_oil_return_flow_delta_k_); return; }
   if (key == "ow_offset_0") { doNumber(ow_offset_[0]); return; }
   if (key == "ow_offset_1") { doNumber(ow_offset_[1]); return; }
   if (key == "ow_offset_2") { doNumber(ow_offset_[2]); return; }
@@ -557,9 +654,46 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.sw_sc_prohibit_z2_heating = get_sw(sw_sc_prohibit_z2_heating_);
   current_snapshot_.sw_sc_prohibit_z2_cooling = get_sw(sw_sc_prohibit_z2_cooling_);
 
+  // Virtual thermostat wiring test (/vt-test): raw bus facts and driven relay
+  if (ecodan_ != nullptr) {
+    const auto &st = ecodan_->get_status();
+    current_snapshot_.dip1 = st.DipSwitch1;
+    current_snapshot_.dip2 = st.DipSwitch2;
+    current_snapshot_.dip3 = st.DipSwitch3;
+    current_snapshot_.master_z1 = st.MasterZone1;
+    current_snapshot_.master_z2 = st.MasterZone2;
+    current_snapshot_.prohibit_heat_z1 = st.ProhibitHeatingZ1;
+    current_snapshot_.prohibit_heat_z2 = st.ProhibitHeatingZ2;
+    // Oil return boost: monobloc (dip SW1-7 ON) manages oil internally — not applicable.
+    current_snapshot_.monobloc = st.is_monobloc();
+  }
+  current_snapshot_.vt_relay_z1 = get_sw(sw_relay_z1_);
+  current_snapshot_.vt_relay_z2 = get_sw(sw_relay_z2_);
+  current_snapshot_.vt_ovr_z1 = get_sw(sw_odin_override_z1_);
+  current_snapshot_.vt_ovr_z2 = get_sw(sw_odin_override_z2_);
+  current_snapshot_.vt_force_z1 = vt_forced_[0];
+  current_snapshot_.vt_force_z2 = vt_forced_[1];
+  current_snapshot_.vt_left_z1 = vt_forced_[0] ? (int32_t) (vt_force_until_ms_[0] - millis()) / 1000.0f : 0.0f;
+  current_snapshot_.vt_left_z2 = vt_forced_[1] ? (int32_t) (vt_force_until_ms_[1] - millis()) / 1000.0f : 0.0f;
+  current_snapshot_.vt_input_z1 = (num_vt_input_z1_ != nullptr && num_vt_input_z1_->has_state()) ? num_vt_input_z1_->state : NAN;
+  current_snapshot_.vt_input_z2 = (num_vt_input_z2_ != nullptr && num_vt_input_z2_->has_state()) ? num_vt_input_z2_->state : NAN;
+
   // Populate Floats
   current_snapshot_.hp_feed_temp = get_f(hp_feed_temp_);
   current_snapshot_.hp_return_temp = get_f(hp_return_temp_);
+  if (ecodan_ != nullptr) {
+    auto &st = ecodan_->get_status();
+    current_snapshot_.z1_feed_temp = st.z1_feed_temperature();
+    current_snapshot_.z1_return_temp = st.z1_return_temperature();
+    current_snapshot_.z2_feed_temp = st.z2_feed_temperature();
+    current_snapshot_.z2_return_temp = st.z2_return_temperature();
+    current_snapshot_.mixing_tank_temp = st.has_mixing_tank() ? st.MixingTankTemperature : NAN;
+    current_snapshot_.capacity_limit_requested = ecodan_->get_capacity_limit();
+    const uint8_t cap_idx = st.CapacityLimitActiveIndex;
+    current_snapshot_.capacity_limit_active = cap_idx == 0 ? 100 : (cap_idx >= 10 ? 0 : cap_idx * 10);
+    current_snapshot_.capacity_limit_override =
+        current_snapshot_.capacity_limit_active != current_snapshot_.capacity_limit_requested;
+  }
   current_snapshot_.outside_temp = get_f(outside_temp_);
   current_snapshot_.liquid_pipe_temp = get_f(liquid_pipe_temp_);
   current_snapshot_.condensing_temp = get_f(condensing_temp_);
@@ -581,8 +715,13 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.sel_lockout_strategy = get_sel(lockout_strategy_);
   current_snapshot_.sw_power_mode = get_sw(sw_power_mode_);
   current_snapshot_.sw_service_codes_enabled = get_sw(sw_service_codes_enabled_);
+  current_snapshot_.sw_uart_debug_enabled = get_sw(sw_uart_debug_enabled_);
   current_snapshot_.sw_holiday_mode = get_sw(sw_holiday_mode_);
   current_snapshot_.sw_legionella_enable = get_sw(sw_legionella_dhw_automation_);
+  current_snapshot_.sw_oil_return_enabled = get_sw(sw_oil_return_enabled_);
+  current_snapshot_.oil_return_active = (bin_oil_return_active_ && bin_oil_return_active_->has_state())
+                                          ? bin_oil_return_active_->state : false;
+  current_snapshot_.oil_return_low_speed_hours = get_f(sensor_oil_return_low_speed_hours_);
 
   current_snapshot_.heating_consumed = get_f(heating_consumed_);
   current_snapshot_.heating_produced = get_f(heating_produced_);
@@ -611,7 +750,14 @@ void EcodanDashboard::update_snapshot_() {
   get_n(num_temperature_feedback_z1_, current_snapshot_.num_temperature_feedback_z1);
   get_n(num_temperature_feedback_z2_, current_snapshot_.num_temperature_feedback_z2);
 
+  // kWh meter feedback (external energy meter reading)
+  get_n(solver_kwh_meter_feedback_, current_snapshot_.num_solver_kwh_meter_feedback);
+
   get_n(num_legionella_dhw_setpoint_, current_snapshot_.num_legionella_dhw_setpoint);
+  get_n(num_oil_return_low_freq_, current_snapshot_.num_oil_return_low_freq);
+  get_n(num_oil_return_low_hours_, current_snapshot_.num_oil_return_low_hours);
+  get_n(num_oil_return_duration_min_, current_snapshot_.num_oil_return_duration_min);
+  get_n(num_oil_return_flow_delta_k_, current_snapshot_.num_oil_return_flow_delta_k);
 
   // -1.0 is the "no stored setpoint" sentinel — surface it as null
   if (legionella_saved_dhw_setpoint_ != nullptr && legionella_saved_dhw_setpoint_->value() >= 0.0f) {
@@ -676,6 +822,7 @@ void EcodanDashboard::update_snapshot_() {
   current_snapshot_.sel_operating_mode_z2 = get_sel(sel_operating_mode_z2_);
   current_snapshot_.sel_temp_source_z1 = get_sel(sel_temp_source_z1_);
   current_snapshot_.sel_temp_source_z2 = get_sel(sel_temp_source_z2_);
+  current_snapshot_.sel_solver_kwh_meter_feedback_source = get_sel(solver_kwh_meter_feedback_source_);
 
   for (int i = 0; i < OW_PROBE_COUNT; i++) current_snapshot_.ow_sensor[i] = get_f(ow_sensor_[i]);
   for (int i = 0; i < OW_PROBE_COUNT; i++) get_n(ow_offset_[i], current_snapshot_.ow_offset[i]);
@@ -818,6 +965,11 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
 
   p_f("hp_feed_temp",                  snap.hp_feed_temp);
   p_f("hp_return_temp",                snap.hp_return_temp);
+  p_f("z1_feed_temp",                  snap.z1_feed_temp);
+  p_f("z1_return_temp",                snap.z1_return_temp);
+  p_f("z2_feed_temp",                  snap.z2_feed_temp);
+  p_f("z2_return_temp",                snap.z2_return_temp);
+  p_f("mixing_tank_temp",              snap.mixing_tank_temp);
   p_f("outside_temp",                  snap.outside_temp);
   p_f("liquid_pipe_temp",              snap.liquid_pipe_temp);
   p_f("condensing_temp",               snap.condensing_temp);
@@ -894,6 +1046,7 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_b("ow_enable",                   snap.sw_ow_enable);
   p_b("power_mode", snap.sw_power_mode);
   p_b("service_codes_enabled", snap.sw_service_codes_enabled);
+  p_b("uart_debug_enabled", snap.sw_uart_debug_enabled);
   p_b("holiday_mode",          snap.sw_holiday_mode);
   p_b("legionella_enabled", snap.sw_legionella_enable);
 
@@ -907,11 +1060,14 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_lim("temp_feedback_z1_lim",  snap.num_temperature_feedback_z1);
   p_n("temperature_feedback_z2", snap.num_temperature_feedback_z2.val);
   p_lim("temp_feedback_z2_lim",  snap.num_temperature_feedback_z2);
+  p_n("solver_kwh_meter_feedback", snap.num_solver_kwh_meter_feedback.val);
+  p_lim("solver_kwh_meter_feedback_lim", snap.num_solver_kwh_meter_feedback);
 
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
   p_sel("lockout_duration", snap.sel_lockout_duration);
   p_sel("lockout_strategy", snap.sel_lockout_strategy);
+  p_sel("solver_kwh_meter_feedback_source", snap.sel_solver_kwh_meter_feedback_source);
 
   p_b("server_control_enabled",          snap.sw_server_control);
   p_b("server_control_prohibit_dhw",     snap.sw_sc_prohibit_dhw);
@@ -923,6 +1079,22 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
   p_n("legionella_dhw_setpoint",  snap.num_legionella_dhw_setpoint.val);
   p_lim("legionella_dhw_setpoint_lim", snap.num_legionella_dhw_setpoint);
   p_f("legionella_saved_dhw_setpoint", snap.legionella_saved_dhw_setpoint);
+
+  p_b("oil_return_enabled", snap.sw_oil_return_enabled);
+  p_b("oil_return_active",  snap.oil_return_active);
+  p_b("monobloc",           snap.monobloc);
+  p_n("oil_return_low_freq",     snap.num_oil_return_low_freq.val);
+  p_lim("oil_return_low_freq_lim",     snap.num_oil_return_low_freq);
+  p_n("oil_return_low_hours",    snap.num_oil_return_low_hours.val);
+  p_lim("oil_return_low_hours_lim",    snap.num_oil_return_low_hours);
+  p_n("oil_return_duration_min", snap.num_oil_return_duration_min.val);
+  p_lim("oil_return_duration_min_lim", snap.num_oil_return_duration_min);
+  p_n("oil_return_flow_delta_k", snap.num_oil_return_flow_delta_k.val);
+  p_lim("oil_return_flow_delta_k_lim", snap.num_oil_return_flow_delta_k);
+  p_f("oil_return_low_speed_hours", snap.oil_return_low_speed_hours);
+  p_n("capacity_limit_requested", snap.capacity_limit_requested);
+  p_n("capacity_limit_active",    snap.capacity_limit_active);
+  p_b("capacity_limit_override",  snap.capacity_limit_override);
 
   if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
 
@@ -990,6 +1162,38 @@ void EcodanDashboard::handle_state_(AsyncWebServerRequest *request) {
     p_f(OW_ROLE_KEYS[i], snap.ow_role[i]);
   }
 
+  if (!flush()) { httpd_resp_send_chunk(req, nullptr, 0); return; }
+
+  // Virtual thermostat wiring test (/vt-test)
+  auto p_i = [&](const char* k, int v) {
+    int w = snprintf(buf.data() + off, space_left(), "\"%s\":%d,", k, v);
+    safe_add_offset(w);
+  };
+  p_i("vt_z2_built", (sw_relay_z2_ != nullptr) ? 1 : 0);
+  p_i("dip1", snap.dip1);      p_i("dip2", snap.dip2);       p_i("dip3", snap.dip3);
+  p_i("master_z1", snap.master_z1); p_i("master_z2", snap.master_z2);
+  p_b("vt_relay_z1", snap.vt_relay_z1);   p_b("vt_relay_z2", snap.vt_relay_z2);
+  p_b("vt_ovr_z1", snap.vt_ovr_z1);       p_b("vt_ovr_z2", snap.vt_ovr_z2);
+  p_b("vt_force_z1", snap.vt_force_z1);   p_b("vt_force_z2", snap.vt_force_z2);
+  p_b("prohibit_heat_z1", snap.prohibit_heat_z1); p_b("prohibit_heat_z2", snap.prohibit_heat_z2);
+  p_n("vt_input_z1", snap.vt_input_z1);   p_n("vt_input_z2", snap.vt_input_z2);
+  p_n("vt_left_z1", snap.vt_left_z1);     p_n("vt_left_z2", snap.vt_left_z2);
+
+  // Storage diagnosis, so a report says what is wrong instead of "not mounted".
+  {
+    int wl = snprintf(buf.data() + off, space_left(),
+                      "\"fw_built\":\"%s\",\"lfs_mounted\":%s,\"lfs_reason\":\"%s\",\"flash\":\"%lu MB\",\"flash_chip\":\"%lu MB\",",
+                      __DATE__ " " __TIME__, this->lfs_mounted_ ? "true" : "false", this->lfs_reason_,
+                      (unsigned long)(this->lfs_flash_size_ >> 20), (unsigned long)(this->lfs_flash_chip_ >> 20));
+    safe_add_offset(wl);
+    int wp = snprintf(buf.data() + off, space_left(),
+                      "\"lfs_row\":\"0x%lx + %lu KB\",\"lfs_used\":\"%s0x%lx + %lu KB\",",
+                      (unsigned long)this->lfs_row_addr_, (unsigned long)(this->lfs_row_size_ / 1024),
+                      this->lfs_reserved_ ? "reserved " : "",
+                      (unsigned long)this->lfs_used_addr_, (unsigned long)(this->lfs_used_size_ / 1024));
+    safe_add_offset(wp);
+  }
+
   int w6 = snprintf(buf.data() + off, space_left(), "\"local_ip\":\"%s\",\"_uptime_ms\":%lu}", snap.local_ip, (unsigned long)millis());
   safe_add_offset(w6);
   
@@ -1035,6 +1239,17 @@ void EcodanDashboard::record_history_() {
   rec.outside     = pack_temp_(get_sensor(outside_temp_));
   rec.liquid_pipe = pack_temp_(get_sensor(liquid_pipe_temp_));
   rec.condensing  = pack_temp_(get_sensor(condensing_temp_));
+  rec.dhw         = pack_temp_(get_sensor(dhw_temp_));
+  memset(rec.reserved, 0, sizeof(rec.reserved));
+  // The zones' own emitter water, same accessors the optimizer guards on.
+  if (ecodan_ != nullptr) {
+    auto &st = ecodan_->get_status();
+    rec.z1_feed   = pack_temp_(st.z1_feed_temperature());
+    rec.z1_return = pack_temp_(st.z1_return_temperature());
+    rec.z2_feed   = pack_temp_(st.z2_feed_temperature());
+    rec.z2_return = pack_temp_(st.z2_return_temperature());
+    rec.mix_tank  = pack_temp_(st.has_mixing_tank() ? st.MixingTankTemperature : NAN);
+  }
   
   bool is_running = bin_state_(status_compressor_) || (get_sensor(compressor_frequency_) > 0.0f);
   bool is_thermal_active = false;
@@ -1081,14 +1296,15 @@ void EcodanDashboard::record_history_() {
   if (history_mutex_ != NULL && xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
       last_hist_prod_ = rec.prod;  // update carry-forward
       lfs_write_buf_[lfs_write_buf_count_++] = rec;
-      history_head_  = (history_head_ + 1) % MAX_MINUTES;
-      if (history_count_ < MAX_MINUTES) history_count_++;
+      history_head_  = (history_head_ + 1) % history_max_;
+      if (history_count_ < history_max_) history_count_++;
 
       if (lfs_write_buf_count_ >= LFS_FLUSH_COUNT) {
           // Snapshot for lfs_task_; compute where in the file to write
-          flush_write_pos = (history_head_ + MAX_MINUTES - LFS_FLUSH_COUNT) % MAX_MINUTES;
+          flush_write_pos = (history_head_ + history_max_ - LFS_FLUSH_COUNT) % history_max_;
           memcpy(lfs_flush_snap_, lfs_write_buf_, LFS_FLUSH_COUNT * sizeof(MinuteRecord));
           lfs_flush_snap_count_ = LFS_FLUSH_COUNT;
+          lfs_flush_gen_++;  // the flush task only clears the snapshot it wrote
           lfs_flush_write_pos_  = flush_write_pos;
           lfs_write_buf_count_  = 0;
           do_flush = true;
@@ -1102,15 +1318,13 @@ void EcodanDashboard::record_history_() {
       //ESP_LOGI(TAG, "record_history_: trigger flush lfs_trigger_");
       xSemaphoreGive(lfs_trigger_);
   }
+
+  capture_daily_perf_(ts);
 }
 
 void EcodanDashboard::handle_history_request_(AsyncWebServerRequest *request) {
   httpd_req_t *req = *request;
   
-  bool is_hourly = false;
-  if (request->hasParam("type") && request->getParam("type")->value() == "hour") {
-      is_hourly = true;
-  }
 
   // ── 1. Parse optional ?from=<unix>&to=<unix> query params ──
   uint32_t from_ts = 0, to_ts = 0;
@@ -1140,141 +1354,18 @@ void EcodanDashboard::handle_history_request_(AsyncWebServerRequest *request) {
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
   httpd_resp_set_hdr(req, "Connection", "close");
 
-  // Route to the appropriate helper
-  if (is_hourly) {
-      send_hourly_history_(req, from_ts, to_ts);
-  } else {
-      send_minute_history_(req, from_ts, to_ts);
-  }
-}
-
-void EcodanDashboard::send_hourly_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts) {
-    size_t current_h_count, current_h_head;
-    if (history_mutex_ == NULL || xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
-        httpd_resp_send_chunk(req, "[]", 2);
-        httpd_resp_send_chunk(req, nullptr, 0);
-        return;
-    }
-    current_h_count = hourly_count_;
-    current_h_head  = hourly_head_;
-    xSemaphoreGive(history_mutex_);
-
-    FILE *f = fopen(LFS_HOURLY_PATH, "rb");
-    if (!f || current_h_count == 0) {
-        if (f) fclose(f);
-        httpd_resp_send_chunk(req, "[]", 2);
-        httpd_resp_send_chunk(req, nullptr, 0);
-        return;
-    }
-
-    const size_t oldest_h = (current_h_count == MAX_HOURLY)
-                              ? current_h_head
-                              : (current_h_head + MAX_HOURLY - current_h_count) % MAX_HOURLY;
-
-    // Binary search: first record with timestamp >= from_ts
-    size_t lo = 0, hi = current_h_count;
-    if (from_ts > 0) {
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            size_t fidx = (oldest_h + mid) % MAX_HOURLY;
-            uint32_t ts = 0;
-            fseek(f, (long)(LFS_DATA_OFFSET + fidx * sizeof(HourlyRecord)), SEEK_SET);
-            fread(&ts, sizeof(uint32_t), 1, f);
-            if (ts < from_ts) lo = mid + 1; else hi = mid;
-        }
-    }
-    const size_t first_h = lo;
-
-    // Binary search: one past last record with timestamp <= to_ts
-    lo = first_h; hi = current_h_count;
-    if (to_ts > 0) {
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            size_t fidx = (oldest_h + mid) % MAX_HOURLY;
-            uint32_t ts = 0;
-            fseek(f, (long)(LFS_DATA_OFFSET + fidx * sizeof(HourlyRecord)), SEEK_SET);
-            fread(&ts, sizeof(uint32_t), 1, f);
-            if (ts <= to_ts) lo = mid + 1; else hi = mid;
-        }
-    }
-    const size_t last_h = lo;
-
-    if (httpd_resp_send_chunk(req, "[", 1) != ESP_OK) { fclose(f); return; }
-
-    constexpr size_t H_BATCH = 16;
-    auto hbatch_mem = std::unique_ptr<HourlyRecord[]>(new HourlyRecord[H_BATCH]);
-    HourlyRecord* hbatch = hbatch_mem.get();
-
-    // 2KB Output buffer
-    constexpr size_t OUT_BUF_SIZE = 2048;
-    auto out_buf = std::unique_ptr<char[]>(new char[OUT_BUF_SIZE]);
-    int out_len = 0;
-
-    auto flush_out = [&]() -> bool {
-        if (out_len <= 0) return true;
-        bool ok = (httpd_resp_send_chunk(req, out_buf.get(), out_len) == ESP_OK);
-        out_len = 0;
-        return ok;
-    };
-
-    bool first = true;
-    auto send_h_segment = [&](size_t file_pos, size_t n) -> bool {
-        if (fseek(f, (long)(LFS_DATA_OFFSET + file_pos * sizeof(HourlyRecord)), SEEK_SET) != 0)
-            return false;
-        size_t done = 0;
-        while (done < n) {
-            size_t chunk = std::min(n - done, H_BATCH);
-            size_t got   = fread(hbatch, sizeof(HourlyRecord), chunk, f);
-            for (size_t j = 0; j < got; j++) {
-                if (hbatch[j].timestamp == 0 || hbatch[j].timestamp <= 1000000000UL) continue;
-                
-                if (out_len + 200 >= OUT_BUF_SIZE) {
-                    if (!flush_out()) return false;
-                }
-
-                if (!first) out_buf.get()[out_len++] = ',';
-                first = false;
-
-                int len = snprintf(out_buf.get() + out_len, OUT_BUF_SIZE - out_len,
-                    "[%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
-                    hbatch[j].timestamp, hbatch[j].avg_outside,
-                    hbatch[j].total_cons, hbatch[j].total_prod,
-                    hbatch[j].odin_heat_loss, hbatch[j].odin_cop,
-                    hbatch[j].odin_cost, hbatch[j].odin_solar,
-                    hbatch[j].exp_cons, hbatch[j].exp_prod,
-                    hbatch[j].exp_room_temp, hbatch[j].actual_room_temp,
-                    hbatch[j].actual_dhw_cons, hbatch[j].actual_dhw_prod,
-                    hbatch[j].actual_standby_cons, hbatch[j].price,
-                    hbatch[j].weather, hbatch[j].batt_discharge,
-                    hbatch[j].op_mode, hbatch[j].sched_base,
-                    hbatch[j].sched_min, hbatch[j].sched_max,
-                    hbatch[j].exp_solar_kwh, hbatch[j].decision_reason,
-                    hbatch[j].exp_room_temp_z2, hbatch[j].actual_room_temp_z2);
-                out_len += len;
-            }
-            done += got;
-            if (got < chunk) break;
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-        return true;
-    };
-
-    if (first_h < last_h) {
-        const size_t count    = last_h - first_h;
-        const size_t seg1_pos = (oldest_h + first_h) % MAX_HOURLY;
-        const size_t seg1_len = std::min(count, MAX_HOURLY - seg1_pos);
-        const size_t seg2_len = count - seg1_len;
-        if (!send_h_segment(seg1_pos, seg1_len)) { fclose(f); return; }
-        if (seg2_len > 0 && !send_h_segment(0, seg2_len)) { fclose(f); return; }
-    }
-
-    flush_out();
-    fclose(f);
-    httpd_resp_send_chunk(req, "]", 1);
-    httpd_resp_send_chunk(req, nullptr, 0);
+  // The minute archive is the only history this endpoint still has: the
+  // hourly ring retired with the Asgard box (see setup_lfs).
+  send_minute_history_(req, from_ts, to_ts);
 }
 
 void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, uint32_t to_ts) {
+    if (this->lfs_resizing_) {   // the file the geometry points into is being rewritten
+        httpd_resp_send_chunk(req, "[]", 2);
+        httpd_resp_send_chunk(req, nullptr, 0);
+        return;
+    }
+
     size_t current_count, current_head;
     if (history_mutex_ == NULL || xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
         httpd_resp_send_chunk(req, "[]", 2);
@@ -1301,13 +1392,13 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     }
 
     auto rec_offset = [](size_t idx) -> long { return (long)(LFS_DATA_OFFSET + idx * sizeof(MinuteRecord)); };
-    const size_t oldest_idx = (current_count == MAX_MINUTES) ? current_head : (current_head + MAX_MINUTES - current_count) % MAX_MINUTES;
+    const size_t oldest_idx = (current_count == history_max_) ? current_head : (current_head + history_max_ - current_count) % history_max_;
 
     size_t lo = 0, hi = current_count;
     if (f && current_count > 0) {
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
-            size_t file_idx = (oldest_idx + mid) % MAX_MINUTES;
+            size_t file_idx = (oldest_idx + mid) % history_max_;
             uint32_t ts = 0;
             fseek(f, rec_offset(file_idx), SEEK_SET);
             fread(&ts, sizeof(uint32_t), 1, f);
@@ -1320,7 +1411,7 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     if (f && current_count > first_idx) {
         while (lo2 < hi2) {
             size_t mid = (lo2 + hi2) / 2;
-            size_t file_idx = (oldest_idx + mid) % MAX_MINUTES;
+            size_t file_idx = (oldest_idx + mid) % history_max_;
             uint32_t ts = 0;
             fseek(f, rec_offset(file_idx), SEEK_SET);
             fread(&ts, sizeof(uint32_t), 1, f);
@@ -1351,7 +1442,7 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
 
     bool first = true;
     auto send_record = [&](const MinuteRecord &rec) -> bool {
-        if (out_len + 170 >= OUT_BUF_SIZE) {
+        if (out_len + 220 >= OUT_BUF_SIZE) {
             if (!flush_out()) return false;
         }
 
@@ -1359,11 +1450,12 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
         first = false;
 
         int len = snprintf(out_buf.get() + out_len, OUT_BUF_SIZE - out_len,
-            "[%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d,%d]",
+            "[%lu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
             rec.timestamp, rec.hp_feed, rec.hp_return,
             rec.z1_sp, rec.z2_sp, rec.z1_curr, rec.z2_curr,
             rec.z1_flow, rec.z2_flow, rec.freq, rec.flags,
-            rec.cons, rec.prod, rec.outside, rec.liquid_pipe, rec.condensing);
+            rec.cons, rec.prod, rec.outside, rec.liquid_pipe, rec.condensing, rec.dhw,
+            rec.z1_feed, rec.z1_return, rec.z2_feed, rec.z2_return, rec.mix_tank);
         
         out_len += len;
         return true;
@@ -1374,8 +1466,8 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
         auto mbatch_mem = std::unique_ptr<MinuteRecord[]>(new MinuteRecord[M_BATCH]);
         MinuteRecord* mbatch = mbatch_mem.get();
         const size_t count    = last_idx - first_idx;
-        const size_t seg1_pos = (oldest_idx + first_idx) % MAX_MINUTES;
-        const size_t seg1_len = std::min(count, MAX_MINUTES - seg1_pos);
+        const size_t seg1_pos = (oldest_idx + first_idx) % history_max_;
+        const size_t seg1_len = std::min(count, history_max_ - seg1_pos);
         const size_t seg2_len = count - seg1_len;
 
         auto read_m_segment = [&](size_t file_pos, size_t n, size_t logical_base) -> bool {
@@ -1412,155 +1504,332 @@ void EcodanDashboard::send_minute_history_(httpd_req_t *req, uint32_t from_ts, u
     httpd_resp_send_chunk(req, nullptr, 0);
 }
 
-void EcodanDashboard::handle_export_hourly_(AsyncWebServerRequest *request) {
+// ── Minute archive: dump and restore ────────────────────────────────────────
+// GET exports every record oldest first; POST takes that same file back.
+
+// JSON error with a status the dashboard's fetch() can branch on.
+static void send_error_json_(httpd_req_t *req, const char *status, const char *why) {
+  char body[128];
+  snprintf(body, sizeof(body), "{\"error\":\"%s\"}", why);
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_send(req, body, strlen(body));
+}
+
+void EcodanDashboard::handle_export_minutes_(AsyncWebServerRequest *request) {
   httpd_req_t *req = *request;
 
-  size_t count, head;
-  if (history_mutex_ == NULL ||
-      xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"error\":\"busy\"}", HTTPD_RESP_USE_STRLEN);
+  if (!this->lfs_mounted_) {
+    send_error_json_(req, "503 Service Unavailable", this->lfs_reason_);
     return;
   }
-  count = hourly_count_;
-  head  = hourly_head_;
+  if (this->lfs_resizing_) {
+    send_error_json_(req, "503 Service Unavailable", "the minute ring is being resized");
+    return;
+  }
+
+  size_t head = 0, count = 0, max = 0;
+  size_t flushing = 0, buffered = 0;
+  if (history_mutex_ == NULL || xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) != pdTRUE) {
+    send_error_json_(req, "503 Service Unavailable", "busy");
+    return;
+  }
+  head = history_head_; count = history_count_; max = history_max_;
+  flushing = lfs_flush_snap_count_;
+  if (flushing > 0) memcpy(http_fs_snap_, lfs_flush_snap_, flushing * sizeof(MinuteRecord));
+  buffered = lfs_write_buf_count_;
+  if (buffered > 0) memcpy(http_wb_snap_, lfs_write_buf_, buffered * sizeof(MinuteRecord));
   xSemaphoreGive(history_mutex_);
 
-  if (count == 0) {
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"error\":\"no archive\"}", HTTPD_RESP_USE_STRLEN);
+  // history_count_ are records still in RAM whose file slots are stale: read the file, then RAM.
+  const size_t on_file = (count >= flushing + buffered) ? count - flushing - buffered : 0;
+  const size_t total   = on_file + flushing + buffered;
+  if (total == 0) {
+    send_error_json_(req, "404 Not Found", "no archive");
+    return;
+  }
+  if (max == 0) {
+    send_error_json_(req, "503 Service Unavailable", "minute ring is not initialised");
     return;
   }
 
-  FILE *f = fopen(LFS_HOURLY_PATH, "rb");
-  if (!f) {
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_send(req, "{\"error\":\"archive unreadable\"}", HTTPD_RESP_USE_STRLEN);
+  constexpr size_t BATCH = 16;  // 16 * 64 B = 1 KB, as the history endpoint
+  // Heap, not stack: the httpd task stack is too small for a 1 KB array.
+  auto batch_mem = std::unique_ptr<MinuteRecord[]>(new (std::nothrow) MinuteRecord[BATCH]);
+  if (batch_mem == nullptr) {
+    send_error_json_(req, "500 Internal Server Error", "out of memory");
+    return;
+  }
+  MinuteRecord *batch = batch_mem.get();
+  FILE *f = fopen(LFS_MINUTES_PATH, "rb");
+  if (f == nullptr && on_file > 0) {
+    send_error_json_(req, "500 Internal Server Error", "archive unreadable");
     return;
   }
 
   httpd_resp_set_status(req, "200 OK");
   httpd_resp_set_type(req, "application/octet-stream");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=asgard_history_backup.bin");
+  // The array must outlive this call: the value is only read at the first send.
+  char disp[80];
+  time_t now = this->timestamp();
+  if (now == (time_t) -1) now = time(nullptr);
+  struct tm dt{};
+  localtime_r(&now, &dt);
+  strftime(disp, sizeof(disp), "attachment; filename=\"asgard_minutes_%Y%m%d-%H%M%S.bin\"", &dt);
+  httpd_resp_set_hdr(req, "Content-Disposition", disp);
   httpd_resp_set_hdr(req, "Connection", "close");
 
-  // The export header describes the chronological layout: head == count, so
-  // the box can validate the stream and know how many records to expect.
-  // max_records identifies the ring size (the box truncates to its own).
+  // head == count is the chronological layout; a restorer with less room keeps the newest.
   CircularFileHeader hdr{};
   hdr.magic       = HISTORY_MAGIC;
   hdr.version     = HISTORY_VERSION;
-  hdr.record_size = sizeof(HourlyRecord);
-  hdr.max_records = MAX_HOURLY;
-  hdr.head        = count;
-  hdr.count       = count;
-  if (httpd_resp_send_chunk(req, (const char *)&hdr, sizeof(hdr)) != ESP_OK) {
-    fclose(f);
-    return;
-  }
+  hdr.record_size = sizeof(MinuteRecord);
+  hdr.max_records = (uint32_t) max;
+  hdr.head        = (uint32_t) total;
+  hdr.count       = (uint32_t) total;
+  lfs_helper::tag_minute_dump(hdr);
 
-  const size_t oldest = (count == MAX_HOURLY) ? head
-                                              : (head + MAX_HOURLY - count) % MAX_HOURLY;
-  const size_t seg1   = std::min(count, MAX_HOURLY - oldest);
-  const size_t seg2   = count - seg1;
-
-  constexpr size_t BATCH = 16;  // 16 * 64 B = 1 KB
-  // Heap, not stack: the httpd task stack is too small for a 1 KB array.
-  auto batch_mem = std::unique_ptr<HourlyRecord[]>(new HourlyRecord[BATCH]);
-  HourlyRecord* batch = batch_mem.get();
-
-  auto send_segment = [&](size_t file_pos, size_t n) -> bool {
-    if (n == 0) return true;
-    if (fseek(f, (long)(LFS_DATA_OFFSET + file_pos * sizeof(HourlyRecord)), SEEK_SET) != 0)
-      return false;
-    size_t done = 0;
-    while (done < n) {
-      size_t chunk = std::min(n - done, BATCH);
-      size_t got   = fread(batch, sizeof(HourlyRecord), chunk, f);
-      if (got == 0) return false;
-      if (httpd_resp_send_chunk(req, (const char *)batch, got * sizeof(HourlyRecord)) != ESP_OK)
+  auto send_records = [&](const MinuteRecord *recs, size_t n) -> bool {
+    while (n > 0) {
+      const size_t chunk = std::min(n, BATCH);
+      if (httpd_resp_send_chunk(req, (const char *) recs, chunk * sizeof(MinuteRecord)) != ESP_OK)
         return false;
-      done += got;
-      vTaskDelay(pdMS_TO_TICKS(2));
+      recs += chunk;
+      n    -= chunk;
+      vTaskDelay(pdMS_TO_TICKS(2));  // a 30-day dump must not hold the socket
     }
     return true;
   };
 
-  const bool ok = send_segment(oldest, seg1) && send_segment(0, seg2);
-  fclose(f);
-  if (!ok) {
-    // Client went away; the box will see a truncated stream and reject the
-    // import. Nothing to clean up on this side (read-only endpoint).
-    ESP_LOGW(TAG, "export hourly: stream interrupted");
+  size_t sent = 0;
+  bool broken = httpd_resp_send_chunk(req, (const char *) &hdr, sizeof(hdr)) != ESP_OK;
+  if (!broken && on_file > 0) {
+    const size_t oldest = (count == max) ? head : (head + max - count) % max;
+    size_t pos = oldest, left = on_file;
+    while (left > 0) {
+      const size_t chunk = std::min(std::min(left, BATCH), max - pos);  // wrap at the end
+      if (fseek(f, (long) (LFS_DATA_OFFSET + pos * sizeof(MinuteRecord)), SEEK_SET) != 0 ||
+          fread(batch, sizeof(MinuteRecord), chunk, f) != chunk ||
+          !send_records(batch, chunk)) {
+        broken = true;
+        break;
+      }
+      pos = (pos + chunk) % max;
+      left -= chunk;
+      sent += chunk;
+    }
+  }
+  if (!broken && flushing > 0) broken = !send_records(http_fs_snap_, flushing);
+  if (!broken && buffered > 0) broken = !send_records(http_wb_snap_, buffered);
+  if (f != nullptr) fclose(f);
+  httpd_resp_send_chunk(req, nullptr, 0);  // terminates the body
+
+  if (broken) {
+    // The client went away; the restore refuses a truncated file.
+    ESP_LOGW(TAG, "export minutes: stream interrupted after %zu of %zu records", sent, total);
     return;
   }
-  httpd_resp_send_chunk(req, nullptr, 0);
-  ESP_LOGI(TAG, "export hourly: %lu records sent", (unsigned long)count);
+  ESP_LOGI(TAG, "export minutes: %zu records sent", total);
 }
 
-void EcodanDashboard::handle_export_physics_(AsyncWebServerRequest *request) {
-  httpd_req_t *req = *request;
+// Upper bound on lfs_task_ moving a staged archive (up to 2.7 MB) into the ring.
+static constexpr uint32_t MINUTE_IMPORT_TIMEOUT_MS = 180000;
 
+// POST /dashboard/import/minutes: closes the transfer, waits for the swap, reports the ring.
+void EcodanDashboard::handle_import_minutes_(AsyncWebServerRequest *request) {
+  httpd_req_t *req = *request;
+  MinuteImport &imp = this->minute_import_;
+
+  if (request->method() != HTTP_POST) {
+    send_error_json_(req, "405 Method Not Allowed", "use POST");
+    return;
+  }
+
+  if (!imp.active && !imp.failed) {
+    // Either no body at all, or a body that ended inside the container header.
+    send_error_json_(req, "400 Bad Request",
+                     imp.hdr_have > 0 ? "the file is shorter than its header" : "no upload received");
+    return;
+  }
+
+  if (imp.active) {
+    const bool flushed = flush_minute_batch_();  // the tail, under a full batch
+    if (imp.staging != nullptr) {
+      fclose(imp.staging);
+      imp.staging = nullptr;
+    }
+    if (!flushed) {
+      abort_minute_import_();
+      send_error_json_(req, "400 Bad Request", imp.fail_msg ? imp.fail_msg : "upload failed");
+      return;
+    }
+  }
+
+  if (imp.failed) {
+    const char *why = imp.fail_msg ? imp.fail_msg : "upload failed";
+    ESP_LOGW(TAG, "import minutes: %s", why);
+    abort_minute_import_();
+    send_error_json_(req, "400 Bad Request", why);
+    return;
+  }
+
+  if (imp.staged != imp.keep) {
+    ESP_LOGW(TAG, "import minutes: upload ended after %zu of %zu records", imp.staged, imp.keep);
+    abort_minute_import_();
+    send_error_json_(req, "400 Bad Request", "the upload ended early");
+    return;
+  }
+
+  if (this->lfs_trigger_ == NULL || this->minute_import_done_ == NULL) {
+    abort_minute_import_();
+    send_error_json_(req, "503 Service Unavailable", "history task is not running");
+    return;
+  }
+
+  // Drain a signal left by a swap that never reported back.
+  while (xSemaphoreTake(this->minute_import_done_, 0) == pdTRUE) {}
+
+  imp.apply_requested = true;
+  xSemaphoreGive(this->lfs_trigger_);
+  if (xSemaphoreTake(this->minute_import_done_, pdMS_TO_TICKS(MINUTE_IMPORT_TIMEOUT_MS)) != pdTRUE) {
+    // The swap may still be running, so nothing is cleaned up behind it.
+    ESP_LOGE(TAG, "import minutes: the restore did not report back within %lu s",
+             (unsigned long) (MINUTE_IMPORT_TIMEOUT_MS / 1000));
+    send_error_json_(req, "500 Internal Server Error", "the restore did not finish");
+    return;
+  }
+
+  if (!imp.apply_ok) {
+    const char *why = imp.apply_fail ? imp.apply_fail : "restore failed";
+    ESP_LOGW(TAG, "import minutes: %s", why);
+    send_error_json_(req, "500 Internal Server Error", why);
+    return;
+  }
+
+  char body[128];
+  snprintf(body, sizeof(body),
+           "{\"imported\":%u,\"source_count\":%u,\"dropped_oldest\":%u}",
+           (unsigned) imp.apply_written, (unsigned) imp.hdr.count, (unsigned) imp.skip);
   httpd_resp_set_status(req, "200 OK");
   httpd_resp_set_type(req, "application/json");
-  httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-  httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=asgard_physics_backup.json");
   httpd_resp_set_hdr(req, "Connection", "close");
-
-  // The raw_* entities are the pump's EMA'd "typical day" values - the same
-  // numbers the box's learning step starts from. Absent pointers (single-zone
-  // builds), NaN (never learned) and "not measured" zeros are omitted; the
-  // box's import only writes the keys it receives.
-  char buf[96];
-  auto send_part = [&](const char *s, size_t n) -> bool {
-    return httpd_resp_send_chunk(req, s, n) == ESP_OK;
-  };
-
-  if (!send_part("{", 1)) return;
-  bool first = true;
-  auto add = [&](const char *key, number::Number *n, float min_ok) -> bool {
-    if (n == nullptr) return true;
-    const float v = n->state;
-    if (std::isnan(v) || v <= min_ok) return true;
-    int len = snprintf(buf, sizeof(buf), "%s\"%s\":%.6g",
-                       first ? "" : ",", key, (double)v);
-    if (len < 0 || (size_t)len >= sizeof(buf)) {
-      ESP_LOGW(TAG, "export physics: %s truncated, skipping", key);
-      return true;
-    }
-    first = false;
-    return send_part(buf, (size_t)len);
-  };
-
-  bool ok = true;
-  ok = ok && add("raw_heat_produced",         num_raw_heat_produced_,         -0.001f);
-  ok = ok && add("raw_elec_consumed",         num_raw_elec_consumed_,         -0.001f);
-  ok = ok && add("raw_runtime_hours",         num_raw_runtime_hours_,         -0.001f);
-  ok = ok && add("raw_avg_outside_temp",      num_raw_avg_outside_temp_,      -100.0f);
-  ok = ok && add("raw_avg_room_temp",         num_raw_avg_room_temp_,         -100.0f);
-  ok = ok && add("raw_delta_room_temp",       num_raw_delta_room_temp_,       -100.0f);
-  ok = ok && add("raw_cool_produced",         num_raw_cool_produced_,         -0.001f);
-  ok = ok && add("raw_cool_elec_consumed",    num_raw_cool_elec_consumed_,    -0.001f);
-  ok = ok && add("raw_cool_runtime_hours",    num_raw_cool_runtime_hours_,    -0.001f);
-  ok = ok && add("raw_cool_avg_outside_temp", num_raw_cool_avg_outside_temp_, -100.0f);
-  ok = ok && add("raw_cool_avg_room_temp",    num_raw_cool_avg_room_temp_,    -100.0f);
-  ok = ok && add("raw_hl_tm_product",         num_raw_hl_tm_product_,         0.0f);   // 0 = not measured
-  ok = ok && add("raw_solar_factor",          num_raw_solar_factor_,          0.0f);   // 0 = not learned
-  ok = ok && add("raw_heat_produced_z2",      num_raw_heat_produced_z2_,      -0.001f);
-  ok = ok && add("raw_elec_consumed_z2",      num_raw_elec_consumed_z2_,      -0.001f);
-  ok = ok && add("raw_runtime_hours_z2",      num_raw_runtime_hours_z2_,      -0.001f);
-  ok = ok && add("raw_avg_room_temp_z2",      num_raw_avg_room_temp_z2_,      -100.0f);
-  ok = ok && add("raw_delta_room_temp_z2",    num_raw_delta_room_temp_z2_,    -100.0f);
-  ok = ok && add("raw_cool_produced_z2",      num_raw_cool_produced_z2_,      -0.001f);
-  ok = ok && add("raw_cool_elec_consumed_z2", num_raw_cool_elec_consumed_z2_, -0.001f);
-  ok = ok && add("raw_cool_runtime_hours_z2", num_raw_cool_runtime_hours_z2_, -0.001f);
-  ok = ok && add("raw_cool_avg_room_temp_z2", num_raw_cool_avg_room_temp_z2_, -100.0f);
-  ok = ok && send_part("}", 1);
-  if (ok) send_part(nullptr, 0);
-  else ESP_LOGW(TAG, "export physics: stream interrupted");
+  httpd_resp_send(req, body, strlen(body));
 }
 
+
+void EcodanDashboard::capture_daily_perf_(time_t ts) {
+  struct tm dt{};
+  localtime_r(&ts, &dt);
+  const int32_t day_key = dt.tm_year * 366 + dt.tm_yday;
+  const int secs_today = dt.tm_hour * 3600 + dt.tm_min * 60 + dt.tm_sec;
+
+  auto get = [](sensor::Sensor *s) -> float {
+    return (s && s->has_state() && !std::isnan(s->state)) ? s->state : NAN;
+  };
+  const float v[6] = { get(heating_consumed_), get(heating_produced_),
+                       get(cooling_consumed_), get(cooling_produced_),
+                       get(dhw_consumed_),     get(dhw_delivered_) };
+  DailyClose closing{};
+  if (!daily_perf_.observe(day_key, (uint32_t) ts, secs_today, v, &closing)) return;
+
+  {
+    DailyPerfRecord rec{};
+    rec.day_ts = closing.day_ts;
+    for (int i = 0; i < 6; i++) rec.values[i] = closing.values[i];
+
+    bool wrote = false;
+    if (history_mutex_ != NULL &&
+        xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
+      // One record per date: a day measured again rewrites the slot it already owns instead of filing a second record.
+      const bool same_day = daily_slot_valid_ && closing.day_ts == daily_last_ts_;
+      const size_t pos = same_day ? daily_last_pos_ : daily_head_ % daily_max_;
+      if (!same_day) {
+        daily_head_ = (daily_head_ + 1) % daily_max_;
+        if (daily_count_ < daily_max_) daily_count_++;
+      }
+      FILE *f = fopen(LFS_DAILY_PATH, "r+b");
+      if (f != nullptr) {
+        fseek(f, LFS_DATA_OFFSET + pos * sizeof(rec), SEEK_SET);
+        wrote = (fwrite(&rec, sizeof(rec), 1, f) == 1);
+        if (wrote) {
+          daily_slot_valid_ = true;
+          daily_last_pos_ = pos;
+          daily_last_ts_ = closing.day_ts;
+          CircularFileHeader hdr{};
+          fseek(f, 0, SEEK_SET);
+          if (fread(&hdr, sizeof(hdr), 1, f) == 1) {
+            hdr.head  = (uint32_t)daily_head_;
+            hdr.count = (uint32_t)daily_count_;
+            fseek(f, 0, SEEK_SET);
+            fwrite(&hdr, sizeof(hdr), 1, f);
+          }
+        }
+        fclose(f);
+      }
+      xSemaphoreGive(history_mutex_);
+    }
+    struct tm day_tm{};
+    time_t day_t = (time_t) closing.day_ts;
+    localtime_r(&day_t, &day_tm);
+    ESP_LOGI(TAG, "daily perf %s %04d-%02d-%02d: h %.1f/%.1f c %.1f/%.1f dhw %.1f/%.1f kWh",
+             wrote ? "stored" : "LOST", 1900 + day_tm.tm_year, 1 + day_tm.tm_mon, day_tm.tm_mday,
+             rec.values[0], rec.values[1], rec.values[2],
+             rec.values[3], rec.values[4], rec.values[5]);
+  }
+}
+
+void EcodanDashboard::handle_daily_request_(AsyncWebServerRequest *request) {
+  httpd_req_t *req = *request;
+  httpd_resp_set_status(req, "200 OK");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+
+  DailyPerfRecord recs[MAX_DAILY];
+  size_t head = 0, count = 0;
+  const size_t max = daily_max_;
+  if (history_mutex_ != NULL &&
+      xSemaphoreTake(history_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
+    head = daily_head_; count = daily_count_;
+    xSemaphoreGive(history_mutex_);
+  }
+  if (count > 0) {
+    FILE *f = fopen(LFS_DAILY_PATH, "rb");
+    if (f == nullptr) {
+      count = 0;
+    } else {
+      const size_t start = (head + max - count) % max;
+      const size_t first = std::min(count, max - start);
+      fseek(f, LFS_DATA_OFFSET + start * sizeof(DailyPerfRecord), SEEK_SET);
+      size_t got = fread(recs, sizeof(DailyPerfRecord), first, f);
+      if (count > first) {
+        fseek(f, LFS_DATA_OFFSET, SEEK_SET);
+        got += fread(recs + first, sizeof(DailyPerfRecord), count - first, f);
+      }
+      fclose(f);
+      count = got;
+    }
+  }
+
+  std::string out = "[";
+  char buf[160];
+  for (size_t i = 0; i < count; i++) {
+    time_t t = (time_t)recs[i].day_ts;
+    struct tm dt{};
+    localtime_r(&t, &dt);
+    snprintf(buf, sizeof(buf),
+             "{\"d\":\"%04d-%02d-%02d\",\"hc\":%.1f,\"hp\":%.1f,\"cc\":%.1f,\"cp\":%.1f,\"dc\":%.1f,\"dp\":%.1f}",
+             1900 + dt.tm_year, 1 + dt.tm_mon, dt.tm_mday,
+             recs[i].values[0], recs[i].values[1], recs[i].values[2],
+             recs[i].values[3], recs[i].values[4], recs[i].values[5]);
+    out += buf;
+    if (i + 1 < count) out += ",";
+  }
+  out += "]";
+  httpd_resp_send(req, out.c_str(), out.size());
+}
 
 }  // namespace asgard_dashboard
 }  // namespace esphome
