@@ -105,4 +105,4 @@ else
   info "To upload automatically, set ESPHOME_DEVICE_IP variable near top of script."
 fi
 
-info "Done. Secrets are expected in secrets.yaml and should not be committed."
+info "Done. Secrets are expected in secrets.yaml and should not be committed. Don't forget to push changes to git if everything seems to work as expected"
